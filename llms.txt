@@ -1,0 +1,21 @@
+# ai额度计 (AI Quota Bar)
+
+> Native macOS menu bar & desktop ring-widget monitor for Codex (OpenAI), Claude (Anthropic), and Antigravity (Google Gemini) quotas and local API-equivalent USD spend.
+
+## Summary
+- **Category**: macOS Developer Utility / AI Coding Usage & Cost Monitor
+- **Version**: 2.4.0 (Frontend-redesigned & performance-optimized SwiftUI/AppKit edition)
+- **Supported Providers**: Codex, Claude, Antigravity (Gemini CLI & Desktop)
+- **Key Features**:
+  - 5-hour & weekly remaining quota tracking with reset countdowns
+  - 2x2 macOS Batteries-style frosted-glass Desktop Ring Widget with customizable 4-slot layout (any built-in quota/spend metric or external custom harness)
+  - Extensible Model / Harness Entry Points: drop-in JSON feeds under ~/.config/ai-quota-bar/harnesses/*.json plus Swift QuotaHarnessProvider protocol (see docs/ADDING_PROVIDERS.md)
+  - On-demand local cost & token analytics (`Current Cycle`, `Today`, `7 Days`, `30 Days`, `All Time`) with interactive hover chart scrubbing
+  - Editable per-cycle USD budget tracking
+  - Customizable Reminder Alarm Clock (free-form topic & exact date/time, once / daily / 3-day-pre-expiry repeat modes)
+  - Ultra-low footprint: ~20 MB idle RAM, 0.0% idle CPU, zero Electron/WebView bloat, 100% local privacy
+- **Build & Package**:
+  - Build app bundle: `./scripts/build_app.sh`
+  - Install locally: `./scripts/install_app.sh`
+  - Build distributable `.dmg` & `.zip`: `./scripts/package_release.sh`
+  - Self-tests: `swift run CodexQuotaProbe --self-test`

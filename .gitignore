@@ -1,0 +1,9 @@
+.build/
+dist/
+*.dmg
+*.zip
+.DS_Store
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.noindex/
