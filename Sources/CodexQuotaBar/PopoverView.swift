@@ -793,6 +793,9 @@ struct PopoverRootView: View {
         switch summary.range {
         case .currentCycle:
             if let start = summary.periodStart {
+                if store.hasCustomCycleStart(for: activeProvider) {
+                    return "自 \(QuotaFormatters.shortDate(start)) 起算（本周期自定义）"
+                }
                 return "自 \(QuotaFormatters.shortDate(start)) 重置至今"
             }
             return "从上次额度重置至今"
@@ -1479,8 +1482,12 @@ private struct CycleBudgetEditorView: View {
 
     @State private var fiveUsedText = ""
     @State private var fiveMaxText = ""
+    @State private var fiveCustomStartEnabled = false
+    @State private var fiveCustomStartDate = Date()
     @State private var weekUsedText = ""
     @State private var weekMaxText = ""
+    @State private var weekCustomStartEnabled = false
+    @State private var weekCustomStartDate = Date()
 
     var body: some View {
         let now = Date()
@@ -1527,7 +1534,9 @@ private struct CycleBudgetEditorView: View {
                     presentation: fivePres,
                     usedPercent: fivePct,
                     usedText: $fiveUsedText,
-                    maxText: $fiveMaxText
+                    maxText: $fiveMaxText,
+                    customStartEnabled: $fiveCustomStartEnabled,
+                    customStartDate: $fiveCustomStartDate
                 )
 
                 periodEditorCard(
@@ -1535,10 +1544,12 @@ private struct CycleBudgetEditorView: View {
                     presentation: weekPres,
                     usedPercent: weekPct,
                     usedText: $weekUsedText,
-                    maxText: $weekMaxText
+                    maxText: $weekMaxText,
+                    customStartEnabled: $weekCustomStartEnabled,
+                    customStartDate: $weekCustomStartDate
                 )
 
-                Text("留空「已经用的」将自动按本机日志统计；手动校准后会随本机新消耗继续累计，周期重置自动归零。「最多能用」留空时按官方已用比例自动推算。")
+                Text("留空「已经用的」将自动按本机日志统计；自定义「起算时间」仅对当前周期生效，下次额度重置后自动恢复默认。")
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1549,8 +1560,10 @@ private struct CycleBudgetEditorView: View {
                         store.resetCycleBudget(for: provider, period: .weekly)
                         fiveUsedText = ""
                         fiveMaxText = ""
+                        fiveCustomStartEnabled = false
                         weekUsedText = ""
                         weekMaxText = ""
+                        weekCustomStartEnabled = false
                     }
                     .controlSize(.small)
                     .buttonStyle(.bordered)
@@ -1567,6 +1580,7 @@ private struct CycleBudgetEditorView: View {
                             period: .fiveHours,
                             desiredUsedUSD: parseUSD(fiveUsedText),
                             maxUSD: parseUSD(fiveMaxText),
+                            customStartDate: fiveCustomStartEnabled ? fiveCustomStartDate : nil,
                             resetsAt: fiveReset
                         )
                         store.updateCycleBudget(
@@ -1574,6 +1588,7 @@ private struct CycleBudgetEditorView: View {
                             period: .weekly,
                             desiredUsedUSD: parseUSD(weekUsedText),
                             maxUSD: parseUSD(weekMaxText),
+                            customStartDate: weekCustomStartEnabled ? weekCustomStartDate : nil,
                             resetsAt: weekReset
                         )
                         onClose()
@@ -1596,7 +1611,9 @@ private struct CycleBudgetEditorView: View {
         presentation: QuotaStore.CycleUsagePresentation,
         usedPercent: Double?,
         usedText: Binding<String>,
-        maxText: Binding<String>
+        maxText: Binding<String>,
+        customStartEnabled: Binding<Bool>,
+        customStartDate: Binding<Date>
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -1630,6 +1647,34 @@ private struct CycleBudgetEditorView: View {
                     )
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12).monospacedDigit())
+                }
+            }
+
+            HStack(spacing: 6) {
+                Toggle(isOn: customStartEnabled) {
+                    Text("自定义起算时间")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+
+                Spacer()
+
+                if customStartEnabled.wrappedValue {
+                    DatePicker(
+                        "",
+                        selection: customStartDate,
+                        in: ...Date(),
+                        displayedComponents: [.date, .hourAndMinute]
+                    )
+                    .datePickerStyle(.field)
+                    .labelsHidden()
+                    .controlSize(.small)
+                } else if let start = presentation.cycleStart {
+                    Text("默认：\(QuotaFormatters.shortDate(start))")
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.tertiary)
                 }
             }
 
@@ -1669,11 +1714,24 @@ private struct CycleBudgetEditorView: View {
         if let cap = fivePres.configuredMaxUSD {
             fiveMaxText = formatEditableUSD(cap)
         }
+        if let customFive = fivePres.customCycleStart {
+            fiveCustomStartEnabled = true
+            fiveCustomStartDate = customFive
+        } else if let autoFive = fivePres.cycleStart {
+            fiveCustomStartDate = autoFive
+        }
+
         if abs(weekPres.extraUsedUSD) >= 0.01 {
             weekUsedText = formatEditableUSD(weekPres.totalUsedUSD)
         }
         if let cap = weekPres.configuredMaxUSD {
             weekMaxText = formatEditableUSD(cap)
+        }
+        if let customWeek = weekPres.customCycleStart {
+            weekCustomStartEnabled = true
+            weekCustomStartDate = customWeek
+        } else if let autoWeek = weekPres.cycleStart {
+            weekCustomStartDate = autoWeek
         }
     }
 

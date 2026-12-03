@@ -204,6 +204,10 @@ final class QuotaStore: ObservableObject {
         var extraUsedUSD: Double = 0
         /// The `resetsAt` epoch timestamp for which `extraUsedUSD` was calibrated.
         var offsetCycleResetEpoch: TimeInterval?
+        /// Optional user-configured start timestamp for THIS cycle only (e.g. mid-cycle reset or account switch).
+        /// Automatically clears once `resetsAt` rolls over into the next cycle.
+        var customStartEpoch: TimeInterval?
+        var startCycleResetEpoch: TimeInterval?
 
         func effectiveExtraUsed(for resetsAt: Date?) -> Double {
             guard extraUsedUSD != 0 else { return 0 }
@@ -212,6 +216,14 @@ final class QuotaStore: ObservableObject {
             }
             // If the window rolled over to a newer reset time (> 5 minutes newer), clear the prior cycle's offset.
             return (currentReset - savedReset) > 300 ? 0 : extraUsedUSD
+        }
+
+        func effectiveCustomStart(for resetsAt: Date?) -> Date? {
+            guard let startEpoch = customStartEpoch else { return nil }
+            if let savedReset = startCycleResetEpoch, let currentReset = resetsAt?.timeIntervalSince1970 {
+                if (currentReset - savedReset) > 300 { return nil }
+            }
+            return Date(timeIntervalSince1970: startEpoch)
         }
     }
 
@@ -226,6 +238,7 @@ final class QuotaStore: ObservableObject {
         let isMaxEstimated: Bool
         let remainingUSD: Double?
         let cycleStart: Date?
+        let customCycleStart: Date?
         let resetsAt: Date?
     }
 
@@ -1043,9 +1056,11 @@ final class QuotaStore: ObservableObject {
         period: StatusQuotaPeriod,
         desiredUsedUSD: Double?,
         maxUSD: Double?,
+        customStartDate: Date? = nil,
         resetsAt: Date?
     ) {
         let key = CycleKey(provider: provider, period: period)
+        let prevStart = cycleBudgetConfig(for: provider, period: period).effectiveCustomStart(for: resetsAt)
         let localUSD = cycleUsages[key]?.usd ?? 0
         var config = CycleBudgetConfig()
         if let maxUSD, maxUSD.isFinite, maxUSD > 0 {
@@ -1058,18 +1073,50 @@ final class QuotaStore: ObservableObject {
                 config.offsetCycleResetEpoch = resetsAt?.timeIntervalSince1970
             }
         }
-        if config.maxUSD == nil && config.extraUsedUSD == 0 {
+        if let customStartDate {
+            config.customStartEpoch = customStartDate.timeIntervalSince1970
+            config.startCycleResetEpoch = resetsAt?.timeIntervalSince1970
+        }
+        if config.maxUSD == nil && config.extraUsedUSD == 0 && config.customStartEpoch == nil {
             cycleBudgets.removeValue(forKey: key.storageID)
         } else {
             cycleBudgets[key.storageID] = config
         }
         persistCycleBudgets()
+
+        let startChanged = (prevStart?.timeIntervalSince1970 != customStartDate?.timeIntervalSince1970)
+        if startChanged {
+            cycleUsages.removeValue(forKey: key)
+            costSummaries.removeValue(forKey: CostCacheKey(provider: provider.costProvider, range: .currentCycle))
+            if provider == selectedTabProvider {
+                loadCycleUsagesForSelectedProvider(force: true)
+                if selectedUsageRange == .currentCycle {
+                    loadSelectedCostOnDemand(force: true)
+                }
+            }
+        }
     }
 
     func resetCycleBudget(for provider: UsageProvider, period: StatusQuotaPeriod) {
         let key = CycleKey(provider: provider, period: period)
+        let hadCustomStart = cycleBudgets[key.storageID]?.customStartEpoch != nil
         cycleBudgets.removeValue(forKey: key.storageID)
         persistCycleBudgets()
+        if hadCustomStart {
+            cycleUsages.removeValue(forKey: key)
+            costSummaries.removeValue(forKey: CostCacheKey(provider: provider.costProvider, range: .currentCycle))
+            if provider == selectedTabProvider {
+                loadCycleUsagesForSelectedProvider(force: true)
+                if selectedUsageRange == .currentCycle {
+                    loadSelectedCostOnDemand(force: true)
+                }
+            }
+        }
+    }
+
+    func hasCustomCycleStart(for provider: UsageProvider, now: Date = Date()) -> Bool {
+        guard let bounds = currentCycleBounds(for: provider, now: now) else { return false }
+        return cycleBudgetConfig(for: provider, period: bounds.period).effectiveCustomStart(for: bounds.resetsAt) != nil
     }
 
     func cycleWindowBounds(for provider: UsageProvider, period: StatusQuotaPeriod, now: Date = Date()) -> (start: Date, resetsAt: Date)? {
@@ -1090,6 +1137,11 @@ final class QuotaStore: ObservableObject {
                 .filter { $0 > now }
                 .min()
         }
+        let config = cycleBudgetConfig(for: provider, period: period)
+        if let customStart = config.effectiveCustomStart(for: resetsAt), customStart <= now {
+            let effectiveReset = resetsAt ?? customStart.addingTimeInterval(duration)
+            return (customStart, effectiveReset)
+        }
         guard let resetsAt else { return nil }
         let start = resetsAt.addingTimeInterval(-duration)
         guard start <= now else { return nil }
@@ -1106,6 +1158,7 @@ final class QuotaStore: ObservableObject {
         let key = CycleKey(provider: provider, period: period)
         let usage = cycleUsages[key]
         let config = cycleBudgetConfig(for: provider, period: period)
+        let customStart = config.effectiveCustomStart(for: resetsAt)
         let localUSD = usage?.usd ?? 0
         let extraUSD = config.effectiveExtraUsed(for: resetsAt)
         let totalUsed = max(0, localUSD + extraUSD)
@@ -1120,7 +1173,7 @@ final class QuotaStore: ObservableObject {
         let effectiveMax = config.maxUSD ?? impliedMax
         let remaining = effectiveMax.map { max(0, $0 - totalUsed) }
         let duration: TimeInterval = period == .fiveHours ? 5 * 60 * 60 : 7 * 24 * 60 * 60
-        let start = usage?.start ?? resetsAt?.addingTimeInterval(-duration)
+        let start = usage?.start ?? customStart ?? resetsAt?.addingTimeInterval(-duration)
 
         return CycleUsagePresentation(
             localUsedUSD: localUSD,
@@ -1133,6 +1186,7 @@ final class QuotaStore: ObservableObject {
             isMaxEstimated: config.maxUSD == nil && impliedMax != nil,
             remainingUSD: remaining,
             cycleStart: start,
+            customCycleStart: customStart,
             resetsAt: resetsAt
         )
     }
