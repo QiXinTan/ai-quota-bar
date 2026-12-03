@@ -128,10 +128,13 @@ swift run CodexQuotaProbe --local-costs --all-ranges
 
 ---
 
-## 致谢与许可
+## 开源协议与致谢 (License & Acknowledgments)
 
-本项目源码采用 [MIT License](LICENSE) 开源；界面设计与本地解析实现参考并致谢以下优秀开源项目：
+本项目源码采用 [**MIT License**](LICENSE) 开源协议：
+- **完全允许个人免费使用、学习研究、二次修改、自行编译与内部分发**（也允许其他合法用途），仅需在分发的源码或副本中保留原版权及许可声明。
+
+界面设计与本地解析实现参考并致谢以下开源项目与组件（各自许可证均随安装包一同附带）：
 - [CodexBar](https://github.com/steipete/CodexBar)
 - [ClaudeBar](https://github.com/tddworks/ClaudeBar)
-- [Codenotch](https://github.com/vinzdg/codenotch/tree/v1.27.0)（MIT，随包附带许可证）
-- Zstandard 1.5.7（随包附带许可证）
+- [Codenotch](https://github.com/vinzdg/codenotch/tree/v1.27.0)（MIT License）
+- Zstandard 1.5.7（BSD License）
