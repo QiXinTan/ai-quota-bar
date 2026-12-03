@@ -1,5 +1,9 @@
 # ai额度计 (AI Quota Bar) for macOS
 
+> **Windows / Linux 社区移植** · [中文使用指南与界面示例](docs/desktop/README.md) · [English desktop guide](docs/desktop/README.en.md) · [部署与发布](docs/desktop/RELEASING.md)
+>
+> 感谢 [QiXinTan 及上游贡献者](https://github.com/QiXinTan/ai-quota-bar) 提供原项目。以下为原版 macOS 文档。
+
 > **前端全面视觉重构与极致性能优化版**：专为 **Codex (OpenAI ChatGPT)**、**Claude (Anthropic)**、**Antigravity (Google Gemini)** 以及可扩展第三方 AI Harness 打造的 macOS 原生菜单栏额度监控、本地消费统计与桌面环形小组件应用（纯 Swift + SwiftUI + AppKit，零 Electron、零后台常驻网页渲染、~20 MB 内存、0% 空闲 CPU）。
 
 [English Overview](#english-overview) · [前端优化亮点](#前端优化亮点与重构说明) · [核心功能](#核心功能) · [接入其他模型/Harness](docs/ADDING_PROVIDERS.md) · [安装方式](#安装方式) · [常见问题 FAQ](#常见问题-faq)

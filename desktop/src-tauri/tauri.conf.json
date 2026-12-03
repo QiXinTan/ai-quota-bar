@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "AI Quota Bar",
+  "identifier": "io.github.nek0laos.ai-quota-bar",
+  "version": "0.1.0",
+  "build": { "frontendDist": "../ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'",
+      "capabilities": ["dashboard"]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "publisher": "Nek0laos",
+    "category": "Utility",
+    "license": "MIT",
+    "licenseFile": "../../LICENSE",
+    "copyright": "Copyright (c) 2026 ai额度计 Contributors",
+    "useLocalToolsDir": true,
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "windows": { "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true } },
+    "linux": { "deb": { "files": { "/usr/share/doc/ai-quota-bar/copyright": "../../LICENSE" } } }
+  }
+}

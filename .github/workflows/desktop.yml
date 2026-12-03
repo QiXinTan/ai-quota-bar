@@ -1,0 +1,136 @@
+name: Desktop preview
+
+on:
+  pull_request:
+    paths: ["desktop/**", ".github/workflows/desktop.yml", "LICENSE"]
+  push:
+    tags: ["desktop-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            platform: windows-x64
+            bundle: nsis
+            extension: exe
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            bundle: deb
+            extension: deb
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component rustfmt
+          rustup override set 1.96.0
+      - name: Verify version and tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          test "$version" = "$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          test "$version" = "$(awk -F '"' '/^version = / {print $2; exit}' src-tauri/Cargo.toml)"
+          if [[ "$REF_TYPE" == tag ]]; then
+            test "$REF_NAME" = "desktop-v$version"
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          fi
+      - run: npm ci
+      - run: npm test
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+      - name: Build the installer
+        env:
+          BUNDLE: ${{ matrix.bundle }}
+        run: npm run build -- --bundles "$BUNDLE" --ci -- --locked
+      - name: Collect installer and licenses
+        env:
+          BUNDLE: ${{ matrix.bundle }}
+          EXTENSION: ${{ matrix.extension }}
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          shopt -s nullglob
+          packages=(src-tauri/target/release/bundle/"$BUNDLE"/*."$EXTENSION")
+          test "${#packages[@]}" -eq 1
+          mkdir -p release
+          filename="ai-quota-bar-$version-$PLATFORM"
+          if [[ "$EXTENSION" == exe ]]; then filename="$filename-setup"; fi
+          cp "${packages[0]}" "release/$filename.$EXTENSION"
+          node scripts/licenses.mjs "$TARGET" "release/LICENSES-$PLATFORM.txt"
+          cp ../THIRD_PARTY_NOTICES.md release/THIRD_PARTY_NOTICES.md
+          if [[ "$EXTENSION" == deb ]]; then dpkg-deb --info "release/$filename.$EXTENSION"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: desktop/release/
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: desktop-release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: artifacts
+      - name: Assemble assets and checksums
+        shell: bash
+        run: |
+          mkdir dist
+          cp artifacts/desktop-windows-x64/*.exe artifacts/desktop-linux-x86_64/*.deb dist/
+          cp artifacts/desktop-*/*.txt artifacts/desktop-linux-x86_64/THIRD_PARTY_NOTICES.md dist/
+          cd dist
+          sha256sum *.exe *.deb LICENSES-*.txt THIRD_PARTY_NOTICES.md > SHA256SUMS.txt
+      - name: Create or refresh draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if state="$(gh release view "$TAG" --json isDraft,isPrerelease --jq 'if .isDraft then (if .isPrerelease then "preview-draft" else "draft" end) else "published" end' 2>/dev/null)"; then
+            if [[ "$state" == published ]]; then
+              echo "Release $TAG is already published"
+              exit 0
+            fi
+            test "$state" = preview-draft
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" --verify-tag --draft --prerelease \
+              --title "AI Quota Bar desktop ${TAG#desktop-v}" \
+              --notes "Windows x64 and Ubuntu x86_64 preview. See the desktop README for features, platform limitations, and SHA-256 verification." \
+              dist/*
+          fi
