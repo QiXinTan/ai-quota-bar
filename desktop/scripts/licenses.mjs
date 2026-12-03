@@ -30,6 +30,9 @@ const entries = [...found].map((id) => packages.get(id)).filter((item) => item.s
 entries.sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version));
 const supplemental = new Map([
   ["alloc-stdlib@0.3.0", "alloc-stdlib-0.3.0.txt"],
+  ["dlopen2@0.8.2", "dlopen2-MIT.txt"],
+  ["dlopen2_derive@0.4.3", "dlopen2-MIT.txt"],
+  ["libappindicator-sys@0.10.0", "libappindicator-rs-MIT.txt"],
   ["selectors@0.41.0", "MPL-2.0.txt"],
   ["webview2-com-macros@0.8.1", "webview2-rs-0.39.1.txt"],
   ...["webview2-com", "webview2-com-sys"]
@@ -54,6 +57,19 @@ for (const item of entries) {
     notes.push("License text is available in the upstream crate or repository.");
     console.warn("Review license for " + item.name + " " + item.version + " (" + item.license + ")");
   }
+}
+
+if (target.includes("-linux-")) {
+  notes.push("=".repeat(72), "gst-plugin-tauri 0.0.2",
+    "Bundled by Tauri for Debian. Source: https://github.com/tauri-apps/tauri-gstreamer-plugin/tree/gst-plugin-tauri-v0.0.2",
+    readFileSync(new URL("../licenses/gst-plugin-tauri-MIT.txt", import.meta.url), "utf8").trimEnd());
+}
+if (target.includes("-windows-")) {
+  notes.push("=".repeat(72), "NSIS 3.13",
+    "Source: https://github.com/NSIS-Dev/nsis/tree/v313",
+    readFileSync(new URL("../licenses/NSIS-3.13.txt", import.meta.url), "utf8").trimEnd(),
+    "Tauri NSIS utilities 0.6.1 (MIT OR Apache-2.0)",
+    "Source: https://github.com/tauri-apps/nsis-tauri-utils/tree/nsis_tauri_utils-v0.6.1");
 }
 
 writeFileSync(output, notes.join("\n\n") + "\n");

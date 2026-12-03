@@ -14,6 +14,8 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Nek0laos",
+    "category": "Utility",
     "license": "MIT",
     "licenseFile": "../../LICENSE",
     "copyright": "Copyright (c) 2026 ai额度计 Contributors",
