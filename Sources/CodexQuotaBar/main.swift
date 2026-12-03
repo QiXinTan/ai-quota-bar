@@ -14,8 +14,11 @@ do {
     exit(1)
 }
 
-private let appDelegate = AppDelegate()
-
-let application = NSApplication.shared
-application.delegate = appDelegate
-application.run()
+MainActor.assumeIsolated {
+    let appDelegate = AppDelegate()
+    let application = NSApplication.shared
+    application.delegate = appDelegate
+    withExtendedLifetime(appDelegate) {
+        application.run()
+    }
+}

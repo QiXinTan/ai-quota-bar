@@ -1082,13 +1082,13 @@ struct PopoverRootView: View {
             return .green
         }()
         let label: String = {
-            guard let next else { return "提醒小闹钟" }
+            guard let next else { return "添加提醒" }
             let delta = next.fireDate.timeIntervalSince(now)
             if delta < 24 * 3_600 {
-                return "闹钟 · \(QuotaFormatters.countdown(until: next.fireDate, now: now)) · \(next.alarm.title)"
+                return "\(next.alarm.title) · \(QuotaFormatters.countdown(until: next.fireDate, now: now))"
             }
             let days = max(1, Int(ceil(delta / 86_400)))
-            return "闹钟 · \(days)天后 · \(next.alarm.title)"
+            return "\(next.alarm.title) · \(days)天后"
         }()
         let tooltip: String = {
             guard let next else { return "点击添加提醒事项与提醒时间" }

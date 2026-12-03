@@ -60,7 +60,7 @@
 
 ### 方式一：直接下载安装包（推荐）
 
-前往 [Releases](https://github.com/QiXinTan/ai-quota-bar/releases) 下载最新版安装包（无需 Xcode）：
+前往 [Releases](https://github.com/QiXinTan/ai-quota-bar/releases) 下载最新版安装包（无需 Xcode，**Apple Silicon `arm64` + Intel `x86_64` Universal Binary**，兼容 **macOS 13 Ventura / 14 Sonoma / 15 Sequoia 及以上系统**）：
 - **DMG 安装包**：`ai-quota-bar-v2.4.0-macOS.dmg` —— 双击打开，将 **ai额度计.app** 拖入 `Applications` 即可。
 - **ZIP 压缩包**：`ai-quota-bar-v2.4.0-macOS.zip` —— 解压后拖入 `/Applications` 或 `~/Applications`。
 
@@ -69,7 +69,7 @@
 > xattr -cr /Applications/ai额度计.app
 > ```
 
-### 方式二：从源码编译安装（macOS 13+ / Swift 6+）
+### 方式二：从源码编译安装（macOS 13+ / Swift 5.9+）
 
 ```zsh
 git clone https://github.com/QiXinTan/ai-quota-bar.git
