@@ -61,8 +61,8 @@
 ### 方式一：直接下载安装包（推荐）
 
 前往 [Releases](https://github.com/QiXinTan/ai-quota-bar/releases) 下载最新版安装包（无需 Xcode）：
-- **DMG 安装包**：`ai额度计-v2.4.0-macOS.dmg` —— 双击打开，将 **ai额度计.app** 拖入 `Applications` 即可。
-- **ZIP 压缩包**：`ai额度计-v2.4.0-macOS.zip` —— 解压后拖入 `/Applications` 或 `~/Applications`。
+- **DMG 安装包**：`ai-quota-bar-v2.4.0-macOS.dmg` —— 双击打开，将 **ai额度计.app** 拖入 `Applications` 即可。
+- **ZIP 压缩包**：`ai-quota-bar-v2.4.0-macOS.zip` —— 解压后拖入 `/Applications` 或 `~/Applications`。
 
 > **首次打开提示**：由于开源个人分发包未购买 Apple Developer 签名，若 macOS 提示“无法验证开发者”，请在 **系统设置 → 隐私与安全性** 中点击 **仍要打开**，或执行：
 > ```zsh
