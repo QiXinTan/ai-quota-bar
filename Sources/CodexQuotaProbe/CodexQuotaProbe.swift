@@ -333,7 +333,7 @@ struct CodexQuotaProbe {
         """
         try claudeJSONL.write(to: claudeDir.appendingPathComponent("session.jsonl"), atomically: true, encoding: .utf8)
 
-        // Synthetic AGY transcript (with duplicate step_index)
+        // Synthetic AGY CLI transcript (explicit "model" + duplicate step_index)
         let agyDir = root.appendingPathComponent(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs", isDirectory: true)
         try fm.createDirectory(at: agyDir, withIntermediateDirectories: true)
         let agyJSONL = """
@@ -342,14 +342,34 @@ struct CodexQuotaProbe {
         """
         try agyJSONL.write(to: agyDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
 
+        // Synthetic AGY IDE parent transcript (<USER_SETTINGS_CHANGE> without "model" field on PLANNER_RESPONSE, plus fake "model" inside thinking)
+        let parentID = "11111111-2222-3333-4444-555555555555"
+        let agyIdeParentDir = root.appendingPathComponent(".gemini/antigravity/brain/\(parentID)/.system_generated/logs", isDirectory: true)
+        try fm.createDirectory(at: agyIdeParentDir, withIntermediateDirectories: true)
+        let agyParentJSONL = """
+        {"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"\(ts)","content":"<USER_REQUEST>\\nhi\\n</USER_REQUEST>\\n<USER_SETTINGS_CHANGE>\\nThe user changed setting `Model Selection` from None to Gemini 4 Hydrogen (High). No need to comment.\\n</USER_SETTINGS_CHANGE>"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"\(ts)","input_tokens":100000,"cache_read_tokens":100000,"output_tokens":10000,"thinking":"checking \\"model\\":\\"fake-unpriced\\" in prose"}
+        """
+        try agyParentJSONL.write(to: agyIdeParentDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        // Synthetic AGY IDE subagent transcript (inherits parent model via sender=<parentID>)
+        let agySubDir = root.appendingPathComponent(".gemini/antigravity/brain/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/.system_generated/logs", isDirectory: true)
+        try fm.createDirectory(at: agySubDir, withIntermediateDirectories: true)
+        let agySubJSONL = """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"\(ts)","content":"[Message] timestamp=\(ts) sender=\(parentID) priority=HIGH"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"\(ts)","input_tokens":100000,"cache_read_tokens":0,"output_tokens":10000}
+        """
+        try agySubJSONL.write(to: agySubDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
         let scanner = LocalUsageCostScanner(homeDirectory: root)
         let result = try await scanner.scanIfNeeded(force: true, now: now)
         precondition(result.codex.requests == 1)
         precondition(abs(result.codex.usd - 0.205) < 0.0001)
         precondition(result.claude.requests == 1)
         precondition(abs(result.claude.usd - 0.12) < 0.0001)
-        precondition(result.antigravity.requests == 1)
-        precondition(abs(result.antigravity.usd - 0.075) < 0.0001)
+        precondition(result.antigravity.requests == 3)
+        precondition(result.antigravity.unpricedTokens == 0)
+        precondition(abs(result.antigravity.usd - 0.5325) < 0.0001)
 
         // Verify .currentCycle & .all ranges across providers
         let cycleRes = try await scanner.scanProvider(.claude, range: .currentCycle, customStart: now.addingTimeInterval(-3600), force: true, now: now)

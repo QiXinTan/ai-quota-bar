@@ -484,22 +484,29 @@ public actor LocalUsageCostScanner {
             }
 
         case .antigravity:
-            var files: [(String, FileStamp)] = []
+            var files: [(path: String, brainRoot: String, stamp: FileStamp)] = []
             for folder in ["antigravity", "antigravity-cli"] {
                 try Task.checkCancellation()
                 let brainRoot = home.appendingPathComponent(".gemini/\(folder)/brain", isDirectory: true).path
-                files.append(contentsOf: findRecentAntigravityTranscripts(brainRoot: brainRoot, cutoff: start))
+                for (path, stamp) in findRecentAntigravityTranscripts(brainRoot: brainRoot, cutoff: start) {
+                    files.append((path: path, brainRoot: brainRoot, stamp: stamp))
+                }
             }
             let shouldCache = files.count <= 256
-            for (path, stamp) in files {
+            var timelineCache: [String: AntigravityModelTimeline] = [:]
+            for item in files {
                 try Task.checkCancellation()
                 let parsed: [UsageEvent]
-                if let hit = cache[path], hit.stamp == stamp {
+                if let hit = cache[item.path], hit.stamp == item.stamp {
                     parsed = hit.events
                 } else {
-                    parsed = parseAntigravityTranscriptFast(at: path)
+                    parsed = parseAntigravityTranscriptFast(
+                        at: item.path,
+                        brainRoot: item.brainRoot,
+                        timelineCache: &timelineCache
+                    )
                     if shouldCache {
-                        updates[path] = CachedFile(stamp: stamp, events: parsed, lastAccessed: end)
+                        updates[item.path] = CachedFile(stamp: item.stamp, events: parsed, lastAccessed: end)
                     }
                 }
                 for event in parsed where event.timestamp >= start && event.timestamp <= end + 60 {
@@ -1002,26 +1009,33 @@ public actor LocalUsageCostScanner {
         now: TimeInterval,
         cache: [String: CachedFile]
     ) throws -> (summary: ProviderCostSummary, updates: [String: CachedFile]) {
-        var files: [(String, FileStamp)] = []
+        var files: [(path: String, brainRoot: String, stamp: FileStamp)] = []
         for folder in ["antigravity", "antigravity-cli"] {
             try Task.checkCancellation()
             let brainRoot = home.appendingPathComponent(".gemini/\(folder)/brain", isDirectory: true).path
-            files.append(contentsOf: findRecentAntigravityTranscripts(brainRoot: brainRoot, cutoff: cutoff))
+            for (path, stamp) in findRecentAntigravityTranscripts(brainRoot: brainRoot, cutoff: cutoff) {
+                files.append((path: path, brainRoot: brainRoot, stamp: stamp))
+            }
         }
         var events: [UsageEvent] = []
         var updates: [String: CachedFile] = [:]
+        var timelineCache: [String: AntigravityModelTimeline] = [:]
         // Keep cache bounded cleanly when there are thousands of CLI transcripts.
         let shouldCacheUpdates = files.count <= 256
         var firstTS: TimeInterval?
-        for (path, stamp) in files {
+        for item in files {
             try Task.checkCancellation()
             let parsed: [UsageEvent]
-            if let hit = cache[path], hit.stamp == stamp {
+            if let hit = cache[item.path], hit.stamp == item.stamp {
                 parsed = hit.events
             } else {
-                parsed = parseAntigravityTranscriptFast(at: path)
+                parsed = parseAntigravityTranscriptFast(
+                    at: item.path,
+                    brainRoot: item.brainRoot,
+                    timelineCache: &timelineCache
+                )
                 if shouldCacheUpdates {
-                    updates[path] = CachedFile(stamp: stamp, events: parsed, lastAccessed: now)
+                    updates[item.path] = CachedFile(stamp: item.stamp, events: parsed, lastAccessed: now)
                 }
             }
             for event in parsed where event.timestamp >= cutoff && event.timestamp <= now + 60 {
@@ -1242,6 +1256,12 @@ public actor LocalUsageCostScanner {
     private static let codexTokenBytes = Array("\"token_count\"".utf8)
     private static let claudeUsageBytes = Array("\"usage\"".utf8)
     private static let agyPlannerBytes = Array("\"PLANNER_RESPONSE\"".utf8)
+    private static let agyUserInputBytes = Array("\"USER_INPUT\"".utf8)
+    private static let agySystemMessageBytes = Array("\"SYSTEM_MESSAGE\"".utf8)
+    private static let agySettingsChangeBytes = Array("<USER_SETTINGS_CHANGE>".utf8)
+    private static let agyModelSelBytes = Array("Model Selection` from ".utf8)
+    private static let agyToSepBytes = Array(" to ".utf8)
+    private static let agySenderBytes = Array("sender=".utf8)
     private static let agyDoneBytes = Array("\"DONE\"".utf8)
     private static let agyInputKey = Array("\"input_tokens\":".utf8)
     private static let agyCacheKey = Array("\"cache_read_tokens\":".utf8)
@@ -1249,6 +1269,14 @@ public actor LocalUsageCostScanner {
     private static let agyStepKey = Array("\"step_index\":".utf8)
     private static let agyCreatedKey = Array("\"created_at\":".utf8)
     private static let agyModelKey = Array("\"model\":".utf8)
+    private static let agyContentKey = Array("\"content\":".utf8)
+    private static let agyThinkingKey = Array("\"thinking\":".utf8)
+    private static let agyToolCallsKey = Array("\"tool_calls\":".utf8)
+
+    private struct AntigravityModelTimeline {
+        let parentID: String?
+        let entries: [(timestamp: TimeInterval, model: String)]
+    }
 
     private static func parseCodexSession(at path: String) -> [UsageEvent] {
         let decoder = JSONDecoder()
@@ -1375,28 +1403,241 @@ public actor LocalUsageCostScanner {
     }
 
     /// Zero-JSONDecoder fast scalar extractor for Antigravity transcripts (10x faster across thousands of files).
-    private static func parseAntigravityTranscriptFast(at path: String) -> [UsageEvent] {
+    /// Supports both explicit `"model"` fields (antigravity-cli) and `<USER_SETTINGS_CHANGE>` / parent subagent
+    /// model inheritance used by Antigravity Desktop IDE transcripts.
+    private static func parseAntigravityTranscriptFast(
+        at path: String,
+        brainRoot: String,
+        timelineCache: inout [String: AntigravityModelTimeline]
+    ) -> [UsageEvent] {
         var byStep: [Int: UsageEvent] = [:]
-        forEachMatchingLine(at: path, needles: [agyPlannerBytes]) { raw in
-            guard containsBytes(raw, needle: agyDoneBytes),
-                  let step = extractInt64(raw, key: agyStepKey),
-                  let input = extractInt64(raw, key: agyInputKey),
-                  let cacheRead = extractInt64(raw, key: agyCacheKey),
-                  let output = extractInt64(raw, key: agyOutputKey),
+        var currentModel: String?
+        var timelineEntries: [(timestamp: TimeInterval, model: String)] = []
+        var parentID: String?
+
+        forEachMatchingLine(at: path, needles: [agyPlannerBytes, agyModelSelBytes, agySenderBytes]) { raw in
+            let header = antigravityHeaderPrefix(raw)
+
+            if containsBytes(header, needle: agyUserInputBytes),
+               containsBytes(raw, needle: agySettingsChangeBytes),
+               let selected = extractAntigravityModelSelection(from: raw) {
+                currentModel = selected
+                let ts = extractString(header, key: agyCreatedKey)
+                    .flatMap { QuotaFormatters.parseISO8601($0)?.timeIntervalSince1970 } ?? 0
+                timelineEntries.append((timestamp: ts, model: selected))
+                return
+            }
+
+            if parentID == nil,
+               containsBytes(header, needle: agySystemMessageBytes),
+               let sender = extractAntigravitySenderUUID(from: raw) {
+                parentID = sender
+                return
+            }
+
+            guard containsBytes(header, needle: agyPlannerBytes),
+                  containsBytes(header, needle: agyDoneBytes),
+                  let step = extractInt64(header, key: agyStepKey),
+                  let input = extractInt64(header, key: agyInputKey),
+                  let cacheRead = extractInt64(header, key: agyCacheKey),
+                  let output = extractInt64(header, key: agyOutputKey),
                   input >= 0, cacheRead >= 0, output >= 0, (input + cacheRead + output) > 0,
-                  let tsStr = extractString(raw, key: agyCreatedKey),
+                  let tsStr = extractString(header, key: agyCreatedKey),
                   let ts = QuotaFormatters.parseISO8601(tsStr)?.timeIntervalSince1970 else { return }
 
-            let model = extractString(raw, key: agyModelKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawModel = extractString(header, key: agyModelKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedModel = (rawModel?.isEmpty == false) ? rawModel : currentModel
+            if let resolvedModel, timelineEntries.last?.model != resolvedModel {
+                timelineEntries.append((timestamp: ts, model: resolvedModel))
+            }
             byStep[Int(step)] = UsageEvent(
                 timestamp: ts,
-                model: (model?.isEmpty == false) ? model : nil,
+                model: resolvedModel,
                 uncachedInput: input,
                 cachedInput: cacheRead,
                 output: output
             )
         }
-        return Array(byStep.values)
+
+        timelineCache[path] = AntigravityModelTimeline(parentID: parentID, entries: timelineEntries)
+
+        var events = Array(byStep.values)
+        if let parentID, events.contains(where: { $0.model == nil }) {
+            for idx in events.indices where events[idx].model == nil {
+                if let inherited = resolveParentAntigravityModel(
+                    parentID: parentID,
+                    at: events[idx].timestamp,
+                    brainRoot: brainRoot,
+                    timelineCache: &timelineCache,
+                    depth: 0
+                ) {
+                    let e = events[idx]
+                    events[idx] = UsageEvent(
+                        timestamp: e.timestamp,
+                        model: inherited,
+                        uncachedInput: e.uncachedInput,
+                        cachedInput: e.cachedInput,
+                        cacheWrite5m: e.cacheWrite5m,
+                        cacheWrite1h: e.cacheWrite1h,
+                        output: e.output
+                    )
+                }
+            }
+        }
+        return events
+    }
+
+    private static func resolveParentAntigravityModel(
+        parentID: String,
+        at timestamp: TimeInterval,
+        brainRoot: String,
+        timelineCache: inout [String: AntigravityModelTimeline],
+        depth: Int
+    ) -> String? {
+        guard depth < 4 else { return nil }
+        let parentPath = brainRoot + "/" + parentID + "/.system_generated/logs/transcript.jsonl"
+        let timeline: AntigravityModelTimeline
+        if let cached = timelineCache[parentPath] {
+            timeline = cached
+        } else {
+            timeline = scanAntigravityTimelineOnly(at: parentPath)
+            timelineCache[parentPath] = timeline
+        }
+        if !timeline.entries.isEmpty {
+            var chosen = timeline.entries[0].model
+            for entry in timeline.entries where entry.timestamp <= timestamp + 1 {
+                chosen = entry.model
+            }
+            return chosen
+        }
+        if let grandParent = timeline.parentID, grandParent != parentID {
+            return resolveParentAntigravityModel(
+                parentID: grandParent,
+                at: timestamp,
+                brainRoot: brainRoot,
+                timelineCache: &timelineCache,
+                depth: depth + 1
+            )
+        }
+        return nil
+    }
+
+    private static func scanAntigravityTimelineOnly(at path: String) -> AntigravityModelTimeline {
+        var entries: [(timestamp: TimeInterval, model: String)] = []
+        var parentID: String?
+        forEachMatchingLine(at: path, needles: [agyModelSelBytes, agySenderBytes, agyModelKey]) { raw in
+            let header = antigravityHeaderPrefix(raw)
+            if containsBytes(header, needle: agyUserInputBytes),
+               containsBytes(raw, needle: agySettingsChangeBytes),
+               let selected = extractAntigravityModelSelection(from: raw) {
+                let ts = extractString(header, key: agyCreatedKey)
+                    .flatMap { QuotaFormatters.parseISO8601($0)?.timeIntervalSince1970 } ?? 0
+                entries.append((timestamp: ts, model: selected))
+                return
+            }
+            if parentID == nil,
+               containsBytes(header, needle: agySystemMessageBytes),
+               let sender = extractAntigravitySenderUUID(from: raw) {
+                parentID = sender
+                return
+            }
+            if containsBytes(header, needle: agyPlannerBytes),
+               let model = extractString(header, key: agyModelKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !model.isEmpty,
+               entries.last?.model != model {
+                let ts = extractString(header, key: agyCreatedKey)
+                    .flatMap { QuotaFormatters.parseISO8601($0)?.timeIntervalSince1970 } ?? 0
+                entries.append((timestamp: ts, model: model))
+            }
+        }
+        return AntigravityModelTimeline(parentID: parentID, entries: entries)
+    }
+
+    private static func antigravityHeaderPrefix(_ raw: UnsafeRawBufferPointer) -> UnsafeRawBufferPointer {
+        guard let base = raw.baseAddress, raw.count > 0 else { return raw }
+        var end = raw.count
+        for key in [agyContentKey, agyThinkingKey, agyToolCallsKey] {
+            if let offset = findIndex(in: raw, needle: key), offset < end {
+                end = offset
+            }
+        }
+        return UnsafeRawBufferPointer(start: base, count: end)
+    }
+
+    private static func findIndex(in raw: UnsafeRawBufferPointer, needle: [UInt8], from startOffset: Int = 0) -> Int? {
+        guard let base = raw.baseAddress, startOffset >= 0, raw.count - startOffset >= needle.count else { return nil }
+        return needle.withUnsafeBytes { nBuf in
+            guard let nBase = nBuf.baseAddress,
+                  let hit = memmem(base.advanced(by: startOffset), raw.count - startOffset, nBase, needle.count) else { return nil }
+            return UnsafeRawPointer(hit) - base
+        }
+    }
+
+    /// Parses `"The user changed setting \`Model Selection\` from ... to <Model Name>."` inside `<USER_SETTINGS_CHANGE>`.
+    private static func extractAntigravityModelSelection(from raw: UnsafeRawBufferPointer) -> String? {
+        guard let base = raw.baseAddress,
+              let tagPos = findIndex(in: raw, needle: agySettingsChangeBytes) else { return nil }
+        var searchFrom = tagPos + agySettingsChangeBytes.count
+        var lastSelPos: Int?
+        while let pos = findIndex(in: raw, needle: agyModelSelBytes, from: searchFrom) {
+            lastSelPos = pos
+            searchFrom = pos + agyModelSelBytes.count
+        }
+        guard let selPos = lastSelPos,
+              let toPos = findIndex(in: raw, needle: agyToSepBytes, from: selPos + agyModelSelBytes.count) else {
+            return nil
+        }
+        let start = toPos + agyToSepBytes.count
+        var end = start
+        while end < raw.count {
+            let b = raw[end]
+            // Stop at JSON string end `"`, escaped newline `\n`, XML tag `<`, or sentence period `. `
+            if b == 0x22 || b == 0x3C || b == 0x0A || b == 0x0D { break }
+            if b == 0x5C { break } // backslash escape like \n
+            if b == 0x2E { // '.'
+                let next = end + 1 < raw.count ? raw[end + 1] : 0
+                if next == 0x20 || next == 0x5C || next == 0x3C || next == 0x22 || next == 0 {
+                    break
+                }
+            }
+            end += 1
+        }
+        guard end > start else { return nil }
+        let slice = UnsafeBufferPointer(start: base.advanced(by: start).assumingMemoryBound(to: UInt8.self), count: end - start)
+        return normalizeAntigravityModelName(String(decoding: slice, as: UTF8.self))
+    }
+
+    private static func normalizeAntigravityModelName(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased() != "none" else { return nil }
+        var slug = trimmed.lowercased()
+            .replacingOccurrences(of: "(", with: " ")
+            .replacingOccurrences(of: ")", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: "-")
+        if slug.hasPrefix("claude-") {
+            slug = slug.replacingOccurrences(of: #"(\d)\.(\d)"#, with: "$1-$2", options: .regularExpression)
+        }
+        return slug.isEmpty ? nil : slug
+    }
+
+    private static func extractAntigravitySenderUUID(from raw: UnsafeRawBufferPointer) -> String? {
+        guard let base = raw.baseAddress,
+              let pos = findIndex(in: raw, needle: agySenderBytes) else { return nil }
+        let start = pos + agySenderBytes.count
+        let uuidLen = 36
+        guard start + uuidLen <= raw.count else { return nil }
+        for offset in 0..<uuidLen {
+            let b = raw[start + offset]
+            if offset == 8 || offset == 13 || offset == 18 || offset == 23 {
+                if b != 0x2D { return nil }
+            } else {
+                let isHex = (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66) || (b >= 0x41 && b <= 0x46)
+                if !isHex { return nil }
+            }
+        }
+        let slice = UnsafeBufferPointer(start: base.advanced(by: start).assumingMemoryBound(to: UInt8.self), count: uuidLen)
+        return String(decoding: slice, as: UTF8.self)
     }
 
     private static func findAfterKey(_ raw: UnsafeRawBufferPointer, key: [UInt8]) -> Int? {
@@ -1679,7 +1920,19 @@ public actor LocalUsageCostScanner {
             return TokenRates(input: 0.80, cacheRead: 0.08, cacheWrite5m: 1.00, cacheWrite1h: 1.60, output: 4.00)
         }
 
+        if normalized.hasPrefix("gemini-4-hydrogen") || normalized.hasPrefix("gemini-4.0-hydrogen") {
+            return TokenRates(input: 1.50, cacheRead: 0.075, cacheWrite5m: 1.50, cacheWrite1h: 1.50, output: 7.50)
+        }
         if normalized.hasPrefix("gemini-4-neon") || normalized.hasPrefix("gemini-4.0-neon") {
+            return TokenRates(input: 3.00, cacheRead: 0.15, cacheWrite5m: 3.00, cacheWrite1h: 3.00, output: 15.00)
+        }
+        if normalized.hasPrefix("gemini-4-carbon") || normalized.hasPrefix("gemini-4.0-carbon") {
+            return TokenRates(input: 4.00, cacheRead: 0.20, cacheWrite5m: 4.00, cacheWrite1h: 4.00, output: 20.00)
+        }
+        if normalized.hasPrefix("gemini-4") && (normalized.contains("flash") || normalized.contains("lite")) {
+            return TokenRates(input: 0.75, cacheRead: 0.0375, cacheWrite5m: 0.75, cacheWrite1h: 0.75, output: 3.75)
+        }
+        if normalized.hasPrefix("gemini-4") {
             return TokenRates(input: 3.00, cacheRead: 0.15, cacheWrite5m: 3.00, cacheWrite1h: 3.00, output: 15.00)
         }
         if normalized.hasPrefix("gemini-3") && normalized.contains("flash") {
@@ -1695,6 +1948,12 @@ public actor LocalUsageCostScanner {
             return TokenRates(input: 1.25, cacheRead: 0.125, cacheWrite5m: 1.25, cacheWrite1h: 1.25, output: 10.00)
         }
 
+        if normalized.hasPrefix("gpt-oss-120b") {
+            return TokenRates(input: 0.15, cacheRead: 0.015, cacheWrite5m: 0.15, cacheWrite1h: 0.15, output: 0.60)
+        }
+        if normalized.hasPrefix("gpt-oss") {
+            return TokenRates(input: 0.08, cacheRead: 0.008, cacheWrite5m: 0.08, cacheWrite1h: 0.08, output: 0.30)
+        }
         if normalized.hasPrefix("gpt-6") {
             return TokenRates(input: 2.00, cacheRead: 0.20, cacheWrite5m: 2.50, cacheWrite1h: 2.50, output: 10.00)
         }
