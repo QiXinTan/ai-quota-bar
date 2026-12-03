@@ -121,8 +121,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          if state="$(gh release view "$TAG" --json isDraft,isPrerelease --jq '.isDraft and .isPrerelease' 2>/dev/null)"; then
-            test "$state" = true
+          if state="$(gh release view "$TAG" --json isDraft,isPrerelease --jq 'if .isDraft then (if .isPrerelease then "preview-draft" else "draft" end) else "published" end' 2>/dev/null)"; then
+            if [[ "$state" == published ]]; then
+              echo "Release $TAG is already published"
+              exit 0
+            fi
+            test "$state" = preview-draft
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" --verify-tag --draft --prerelease \

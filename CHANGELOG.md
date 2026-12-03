@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 desktop preview · unreleased
+## 0.1.0 desktop preview · 2026-12-04
 
 - Added a native tray entry, a dual-ring dashboard with light and dark themes, and an optional configurable floating widget.
 - Added read-only Codex session quota and Codex/Claude Code usage with partial API-equivalent cost estimates.
