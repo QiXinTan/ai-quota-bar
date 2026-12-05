@@ -877,7 +877,7 @@ public actor LocalUsageCostScanner {
         let topModels = agg.modelTotals
             .map { ModelUsageShare(name: $0.key, usd: $0.value.usd, tokens: $0.value.tokens) }
             .sorted { lhs, rhs in lhs.usd != rhs.usd ? lhs.usd > rhs.usd : lhs.tokens > rhs.tokens }
-            .prefix(3)
+            .prefix(20)
         let resolvedStart = periodStart ?? earliestOverlay ?? cutoff
 
         return ProviderCostSummary(
@@ -1835,7 +1835,7 @@ public actor LocalUsageCostScanner {
         let topModels = modelTotals
             .map { ModelUsageShare(name: $0.key, usd: $0.value.usd, tokens: $0.value.tokens) }
             .sorted { lhs, rhs in lhs.usd != rhs.usd ? lhs.usd > rhs.usd : lhs.tokens > rhs.tokens }
-            .prefix(3)
+            .prefix(20)
         let resolvedStart = (range == .all ? earliestEventTimestamp : nil) ?? (cutoff > 0 ? cutoff : nil)
 
         return ProviderCostSummary(

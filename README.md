@@ -41,6 +41,10 @@
   - 一眼总览 4 个自定义圆环（预设展示 **Codex / Claude / AGY / 当前 5h 快速窗口**，支持 **仅图标+数值 / 图标+名称 / 名称+数值** 与 **剩余%/已用%** 口径，且任意位置均可鼠标流畅拖拽）；
   - 鼠标悬停小窗点击「自定义」或右键任意圆环，可单独定制 **左上 / 右上 / 左下 / 右下** 每个圆环展示内容（可选 Codex/Claude/AGY 的每周或 5h 余量、Fable/Sonnet 余量、本周期/5h花费、提醒闹钟倒计时、留空，以及任意外部接入模型）；
   - 支持切换 **「嵌入桌面层（系统小组件样式）」** 或 **「悬浮置顶」**，单击圆环直接呼出对应模型详单。
+- **内置多平台详细用量网页看板（按需启动，零外部依赖）**：
+  - 点击底栏「**详细用量**」即可在默认浏览器打开 `ai额度计` 原生同款毛玻璃深/浅色网页看板（仅绑定 `127.0.0.1` 本机回环，未点击时不占任何端口与后台 CPU）；
+  - 完整支持 **全部总览 / Codex / Claude / Antigravity (AGY) / 其他 AI 接入** 视图：渐变进度圆环、多平台堆叠与单平台悬停交互柱状图、Token 缓存命中结构条、全量模型花费排行；
+  - 内置 **可视化外部 AI / Harness 接入中心**（一键导入 Cursor / OpenCode / Windsurf / Copilot / DeepSeek 模板或自定义，保存即同步至菜单栏与桌面 2×2 小窗，并附带 `curl` 本地 HTTP API 与 JSON 推送示例）。
 - **保留多模型 / Harness 扩展接入入口**：
   - **零编译 JSON Harness 接入**：任何外部 CLI、Agent Harness 或编辑器插件只需将标准 JSON 写入 `~/.config/ai-quota-bar/harnesses/*.json`，即可直接出现在主面板与桌面 2×2 小窗槽位中；
   - **原生 Swift 协议扩展**：通过 `QuotaHarnessProvider` 协议与 `CostProvider` 注册表即可快速接入 Cursor、Windsurf、OpenCode、Copilot 等新工具。详见 [接入其他模型与 Harness 指南](docs/ADDING_PROVIDERS.md)。

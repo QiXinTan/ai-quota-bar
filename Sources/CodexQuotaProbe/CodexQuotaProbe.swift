@@ -277,6 +277,15 @@ struct CodexQuotaProbe {
         """.write(to: harnessDir.appendingPathComponent("opencode.json"), atomically: true, encoding: .utf8)
         let loadedHarnesses = CustomHarnessLoader.loadAll(directory: harnessDir)
         precondition(loadedHarnesses.count == 1 && loadedHarnesses[0].id == "opencode" && loadedHarnesses[0].primaryRemainingPercent == 84)
+        precondition(CustomHarnessLoader.sanitizeID("../evil") == nil && CustomHarnessLoader.sanitizeID("cursor_pro-1") == "cursor_pro-1")
+        try CustomHarnessLoader.save(
+            CustomHarnessSnapshot(id: "cursor", name: "Cursor", shortName: "Cursor", primaryRemainingPercent: 77, spendUSD: 11.5, budgetUSD: 20, tokens: 12_000_000, requests: 88),
+            into: harnessDir
+        )
+        let afterSave = CustomHarnessLoader.loadAll(directory: harnessDir)
+        precondition(afterSave.count == 2 && afterSave.first(where: { $0.id == "cursor" })?.tokens == 12_000_000)
+        try CustomHarnessLoader.delete(id: "cursor", in: harnessDir)
+        precondition(CustomHarnessLoader.loadAll(directory: harnessDir).count == 1)
         let slotRoundTrip = try JSONDecoder().decode(
             [DesktopWidgetSlotSelection].self,
             from: JSONEncoder().encode([DesktopWidgetSlotSelection.builtin(.codexWeekly), .builtin(.nextAlarm), .customHarness(id: "opencode")])

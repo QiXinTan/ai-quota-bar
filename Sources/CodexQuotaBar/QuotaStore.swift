@@ -362,6 +362,7 @@ final class QuotaStore: ObservableObject {
     private let agyClient = AntigravityQuotaClient()
     private let usageClient = CodexUsageClient()
     private let costScanner = LocalUsageCostScanner()
+    private var dashboardServer: LocalDashboardServer?
 
     private var codexRefreshState = QuotaRefreshState(refreshInterval: 5 * 60)
     private var claudeRefreshState = QuotaRefreshState(refreshInterval: 5 * 60)
@@ -451,6 +452,8 @@ final class QuotaStore: ObservableObject {
         nextAlarmTimer = nil
         wakeRecoveryTask?.cancel()
         cancelCostScan()
+        dashboardServer?.stop()
+        dashboardServer = nil
 
         let workers = [codexTask, claudeTask, agyTask].compactMap { $0 }
         for worker in workers { worker.cancel() }
@@ -544,9 +547,7 @@ final class QuotaStore: ObservableObject {
     }
 
     var hasLocalUsageDashboard: Bool {
-        let cliPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("codex-usage/src/cli.js").path
-        return FileManager.default.isReadableFile(atPath: cliPath)
+        true
     }
 
     var currentAGYReading: AntigravityCache.Reading? {
@@ -630,14 +631,26 @@ final class QuotaStore: ObservableObject {
     func openDetailedUsageInBrowser() {
         guard !openingDashboard else { return }
         openingDashboard = true
-        dashboardNotice = "正在打开本地看板…"
-        Task { [weak self, usageClient] in
+        dashboardNotice = "正在打开多平台详细看板…"
+        let server: LocalDashboardServer
+        if let existing = dashboardServer {
+            server = existing
+        } else {
+            let created = LocalDashboardServer(store: self, costScanner: costScanner, legacyUsageClient: usageClient)
+            dashboardServer = created
+            server = created
+        }
+        let rangeRaw = selectedUsageRange.rawValue
+        Task { [weak self] in
             defer { self?.openingDashboard = false }
             do {
-                let url = try await usageClient.dashboardURL()
-                var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-                components?.queryItems = nil
-                let target = components?.url ?? url
+                let baseURL = try await server.ensureStarted(initialTab: "overview")
+                var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+                comps?.queryItems = [
+                    URLQueryItem(name: "tab", value: "overview"),
+                    URLQueryItem(name: "range", value: rangeRaw),
+                ]
+                let target = comps?.url ?? baseURL
                 self?.dashboardNotice = nil
                 self?.onRequestClosePopover?()
 
