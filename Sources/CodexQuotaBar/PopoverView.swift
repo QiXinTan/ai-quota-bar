@@ -512,59 +512,86 @@ struct PopoverRootView: View {
     }
 
     private func agyQuotaHero(now: Date) -> some View {
-        VStack(spacing: 8) {
-            if let reading = store.currentAGYReading, !reading.groups.isEmpty {
-                ForEach(reading.groups, id: \.name) { group in
-                    let valid = group.buckets.filter { reading.isValid($0, now: now) }
-                    let five = valid.first { $0.window == "5h" }
-                    let week = valid.first { $0.window == "weekly" }
-                    if five != nil || week != nil {
-                        AGYGroupRingCard(
-                            name: Self.shortAGYGroupName(group.name),
-                            fiveHour: five,
-                            weekly: week,
-                            now: now,
-                            accent: UsageProvider.agy.accent,
-                            accentSecondary: UsageProvider.agy.accentSecondary
-                        )
+        let nativeReading = store.currentAGYReading
+        let routedReading = store.currentAGYRoutedReading
+        let hasNative = nativeReading.map { !$0.groups.isEmpty } ?? false
+        let hasRouted = routedReading.map { !$0.groups.isEmpty } ?? false
+
+        return VStack(spacing: 8) {
+            if hasNative || hasRouted {
+                if let reading = nativeReading, !reading.groups.isEmpty {
+                    ForEach(reading.groups, id: \.name) { group in
+                        let valid = group.buckets.filter { reading.isValid($0, now: now) }
+                        let five = valid.first { $0.window == "5h" }
+                        let week = valid.first { $0.window == "weekly" }
+                        if five != nil || week != nil {
+                            AGYGroupRingCard(
+                                name: Self.shortAGYGroupName(group.name),
+                                fiveHour: five,
+                                weekly: week,
+                                now: now,
+                                accent: UsageProvider.agy.accent,
+                                accentSecondary: UsageProvider.agy.accentSecondary
+                            )
+                        }
+                    }
+
+                    // Compact cycle budget summary bar for AGY native Gemini models only (clickable to edit 5h & weekly limits)
+                    let fiveMin = reading.groups.flatMap(\.buckets)
+                        .filter { $0.window == "5h" && reading.isValid($0, now: now) }
+                        .compactMap(\.remainingPercent).min()
+                    let weekMin = reading.groups.flatMap(\.buckets)
+                        .filter { $0.window == "weekly" && reading.isValid($0, now: now) }
+                        .compactMap(\.remainingPercent).min()
+                    let fiveCycle = store.cyclePresentation(
+                        for: .agy,
+                        period: .fiveHours,
+                        usedPercent: fiveMin.map { max(0, 100 - $0) },
+                        resetsAt: store.cycleWindowBounds(for: .agy, period: .fiveHours, now: now)?.resetsAt,
+                        now: now
+                    )
+                    let weekCycle = store.cyclePresentation(
+                        for: .agy,
+                        period: .weekly,
+                        usedPercent: weekMin.map { max(0, 100 - $0) },
+                        resetsAt: store.cycleWindowBounds(for: .agy, period: .weekly, now: now)?.resetsAt,
+                        now: now
+                    )
+                    HStack(spacing: 6) {
+                        CycleBudgetMiniPill(
+                            prefix: "5h",
+                            cycle: fiveCycle,
+                            accent: UsageProvider.agy.accent
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.15)) { showingCycleBudgetEditor = true }
+                        }
+                        CycleBudgetMiniPill(
+                            prefix: "周",
+                            cycle: weekCycle,
+                            accent: UsageProvider.agy.accent
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.15)) { showingCycleBudgetEditor = true }
+                        }
                     }
                 }
 
-                // Compact cycle budget summary bar for AGY (clickable to edit 5h & weekly limits)
-                let fiveMin = reading.groups.flatMap(\.buckets)
-                    .filter { $0.window == "5h" && reading.isValid($0, now: now) }
-                    .compactMap(\.remainingPercent).min()
-                let weekMin = reading.groups.flatMap(\.buckets)
-                    .filter { $0.window == "weekly" && reading.isValid($0, now: now) }
-                    .compactMap(\.remainingPercent).min()
-                let fiveCycle = store.cyclePresentation(
-                    for: .agy,
-                    period: .fiveHours,
-                    usedPercent: fiveMin.map { max(0, 100 - $0) },
-                    resetsAt: store.cycleWindowBounds(for: .agy, period: .fiveHours, now: now)?.resetsAt,
-                    now: now
-                )
-                let weekCycle = store.cyclePresentation(
-                    for: .agy,
-                    period: .weekly,
-                    usedPercent: weekMin.map { max(0, 100 - $0) },
-                    resetsAt: store.cycleWindowBounds(for: .agy, period: .weekly, now: now)?.resetsAt,
-                    now: now
-                )
-                HStack(spacing: 6) {
-                    CycleBudgetMiniPill(
-                        prefix: "5h",
-                        cycle: fiveCycle,
-                        accent: UsageProvider.agy.accent
-                    ) {
-                        withAnimation(.easeInOut(duration: 0.15)) { showingCycleBudgetEditor = true }
-                    }
-                    CycleBudgetMiniPill(
-                        prefix: "周",
-                        cycle: weekCycle,
-                        accent: UsageProvider.agy.accent
-                    ) {
-                        withAnimation(.easeInOut(duration: 0.15)) { showingCycleBudgetEditor = true }
+                // Separate routed third-party model quota rings (e.g. Claude / GPT / Opus) — excluded from menu bar & main totals
+                if let routed = routedReading, !routed.groups.isEmpty {
+                    ForEach(routed.groups, id: \.name) { group in
+                        let valid = group.buckets.filter { routed.isValid($0, now: now) }
+                        let five = valid.first { $0.window == "5h" }
+                        let week = valid.first { $0.window == "weekly" }
+                        if five != nil || week != nil {
+                            AGYGroupRingCard(
+                                name: Self.shortAGYGroupName(group.name),
+                                badge: "单独计算 · 不计入状态栏",
+                                fiveHour: five,
+                                weekly: week,
+                                now: now,
+                                accent: UsageProvider.claude.accent,
+                                accentSecondary: UsageProvider.claude.accentSecondary
+                            )
+                        }
                     }
                 }
             } else {
@@ -1328,6 +1355,7 @@ private struct QuotaRingCard: View {
 
 private struct AGYGroupRingCard: View {
     let name: String
+    var badge: String? = nil
     let fiveHour: AntigravityQuotaGroup.Bucket?
     let weekly: AntigravityQuotaGroup.Bucket?
     let now: Date
@@ -1336,9 +1364,20 @@ private struct AGYGroupRingCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(name)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.primary.opacity(0.92))
+            HStack(spacing: 6) {
+                Text(name)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary.opacity(0.92))
+                Spacer(minLength: 4)
+                if let badge {
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(accent.opacity(0.92))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(accent.opacity(0.11)))
+                }
+            }
 
             HStack(spacing: 12) {
                 if let five = fiveHour, let pct = five.remainingPercent {

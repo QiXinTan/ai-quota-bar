@@ -1470,38 +1470,64 @@ enum LocalDashboardHTML {
             </div>`}
       </section>
 
-      ${routed ? renderRoutedUsageSection(routed, rangeLabel) : ''}
+      ${((p.routedGroups || []).length > 0 || routed) ? renderRoutedUsageSection(p.routedGroups || [], routed, rangeLabel) : ''}
 
       ${renderFooterHTML(data)}
     `;
   }
 
-  function renderRoutedUsageSection(r, rangeLabel) {
+  function renderRoutedUsageSection(routedGroups, r, rangeLabel) {
     const rAccent = '#E6804D';
     const rAccent2 = '#F59E0B';
-    const rBuckets = r.buckets || [];
-    const rModels = r.models || [];
-    const rUseTokens = r.pricedTokens === 0 && r.totalTokens > 0;
-    const rPeak = Math.max(...rBuckets.map(b => rUseTokens ? b.tokens : b.usd), 0.0001);
-    const rMaxModelUSD = Math.max(...rModels.map(m => m.usd), 0.0001);
-    return `
-      <!-- Separate Routed Third-Party Model Stats (e.g. Opus inside AGY) -->
-      <section class="card" style="border-color:rgba(230,128,77,0.32);">
-        <div class="section-head">
-          <div class="section-title">
-            <span class="provider-orb" style="background:${rAccent};box-shadow:0 0 10px ${rAccent}88"></span>
-            <span>${esc(r.label)} · ${rangeLabel}单独统计</span>
-            <span class="pill" style="color:${rAccent};border-color:rgba(230,128,77,0.38);">不计入 AGY 主用量与剩余额度</span>
-          </div>
-          <span class="section-sub mono">仅统计在 AGY 内调用的第三方模型</span>
-        </div>
+    const hasGroups = routedGroups.length > 0;
+    const titleLabel = r
+      ? (hasGroups ? `Claude / GPT · ${esc(r.label)} 单独额度与用量` : `${esc(r.label)} · ${rangeLabel}单独统计`)
+      : 'Claude / GPT · 单独额度';
 
-        <div class="two-col" style="margin-top:8px;">
+    const groupsHTML = hasGroups ? `
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;margin-top:8px;">
+        ${routedGroups.map(g => {
+          const shortName = g.name === 'Claude and GPT models' ? 'Claude / GPT' : g.name;
+          return `
+            <div style="padding:12px 14px;border-radius:14px;background:rgba(255,255,255,0.025);border:1px solid var(--border);">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+                <strong style="font-size:13px;">${esc(shortName)}</strong>
+                <span class="pill mono" style="font-size:10.5px;">独立模型池</span>
+              </div>
+              <div class="rings-row">
+                <div class="ring-box">
+                  ${renderRingSVG(g.fiveHourRemaining, rAccent, rAccent2, 62, 6)}
+                  <div class="ring-info">
+                    <div class="ring-title">5 小时窗口</div>
+                    <div class="ring-reset mono">${fmtCountdown(g.fiveHourResetsAt)}</div>
+                  </div>
+                </div>
+                <div class="ring-box">
+                  ${renderRingSVG(g.weeklyRemaining, rAccent, rAccent2, 62, 6)}
+                  <div class="ring-info">
+                    <div class="ring-title">每周周期</div>
+                    <div class="ring-reset mono">${fmtCountdown(g.weeklyResetsAt)}</div>
+                  </div>
+                </div>
+              </div>
+            </div>`;
+        }).join('')}
+      </div>` : '';
+
+    let usageHTML = '';
+    if (r) {
+      const rBuckets = r.buckets || [];
+      const rModels = r.models || [];
+      const rUseTokens = r.pricedTokens === 0 && r.totalTokens > 0;
+      const rPeak = Math.max(...rBuckets.map(b => rUseTokens ? b.tokens : b.usd), 0.0001);
+      const rMaxModelUSD = Math.max(...rModels.map(m => m.usd), 0.0001);
+      usageHTML = `
+        <div class="two-col" style="${hasGroups ? 'margin-top:16px;padding-top:14px;border-top:1px solid var(--border);' : 'margin-top:8px;'}">
           <div>
             <div class="chart-hero">
               <div>
                 <div class="hero-usd mono" id="pRoutedHeroVal">${rUseTokens ? fmtTokens(r.totalTokens || 0) : fmtUSD(r.usd || 0)}</div>
-                <div class="hero-sub mono" id="pRoutedHeroSub">${esc(r.label)} 独立成本估算</div>
+                <div class="hero-sub mono" id="pRoutedHeroSub">${esc(r.label)} · ${rangeLabel}独立成本估算</div>
               </div>
               <div class="hero-stats mono" id="pRoutedHeroStats">
                 <div>Token <strong>${fmtTokens(r.totalTokens || 0)}</strong></div>
@@ -1556,7 +1582,22 @@ enum LocalDashboardHTML {
               <span>输出 ${fmtTokens(r.outputTokens || 0)}</span>
             </div>
           </div>
+        </div>`;
+    }
+
+    return `
+      <!-- Separate Routed Third-Party Model Quota & Usage (e.g. Claude / GPT / Opus inside AGY) -->
+      <section class="card" style="border-color:rgba(230,128,77,0.32);">
+        <div class="section-head">
+          <div class="section-title">
+            <span class="provider-orb" style="background:${rAccent};box-shadow:0 0 10px ${rAccent}88"></span>
+            <span>${titleLabel}</span>
+            <span class="pill" style="color:${rAccent};border-color:rgba(230,128,77,0.38);">单独计算 · 不计入状态栏与主用量</span>
+          </div>
+          <span class="section-sub mono">AGY 内第三方模型独立统计</span>
         </div>
+        ${groupsHTML}
+        ${usageHTML}
       </section>`;
   }
 

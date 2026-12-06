@@ -107,10 +107,14 @@ struct CodexQuotaProbe {
         precondition(apiSnapshot.weeklyWindowStart == Date(timeIntervalSince1970: 1_800_000_000))
         precondition(apiSnapshot.remainingCredits == 42.5)
 
-        let localAGY = Data(#"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"window":"5h","remaining":{"case":"remainingFraction","value":0.75}},{"window":"weekly","remainingFraction":0,"disabled":true}]},{"displayName":"Claude and GPT models","buckets":[{"window":"5h","remainingFraction":0.0},{"window":"weekly","remainingFraction":0.5}]}]}}"#.utf8)
+        let localAGY = Data(#"{"response":{"groups":[{"displayName":"Claude and GPT models","buckets":[{"window":"5h","remainingFraction":0.0},{"window":"weekly","remainingFraction":0.5}]},{"displayName":"Gemini Models","buckets":[{"window":"5h","remaining":{"case":"remainingFraction","value":0.75}},{"window":"weekly","remainingFraction":0,"disabled":true}]}]}}"#.utf8)
         let groups = AntigravityQuotaClient.decodeRunningQuota(localAGY)
-        precondition(groups.count == 1 && groups.first?.name == "Gemini Models" && groups.first?.buckets.count == 1)
-        precondition(groups.first?.buckets.first?.remainingPercent == 75)
+        precondition(groups.count == 2 && groups[0].name == "Gemini Models" && groups[1].name == "Claude and GPT models")
+        let nativeGroups = AntigravityQuotaGroup.nativeGroupsOnly(groups)
+        let routedGroups = AntigravityQuotaGroup.routedGroupsOnly(groups)
+        precondition(nativeGroups.count == 1 && nativeGroups.first?.name == "Gemini Models" && nativeGroups.first?.buckets.count == 1)
+        precondition(nativeGroups.first?.buckets.first?.remainingPercent == 75)
+        precondition(routedGroups.count == 1 && routedGroups.first?.name == "Claude and GPT models" && routedGroups.first?.buckets.count == 2)
 
         let accountNow = Date(timeIntervalSince1970: 1_800_000_000)
         let threeDays: TimeInterval = 3 * 24 * 60 * 60

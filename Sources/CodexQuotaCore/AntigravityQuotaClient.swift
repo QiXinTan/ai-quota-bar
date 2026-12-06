@@ -34,6 +34,14 @@ public struct AntigravityQuotaGroup: Codable, Equatable, Sendable {
     public static func nativeGroupsOnly(_ groups: [AntigravityQuotaGroup]) -> [AntigravityQuotaGroup] {
         groups.filter { !$0.buckets.isEmpty && $0.isNativeAGYModelGroup }
     }
+
+    public static func routedGroupsOnly(_ groups: [AntigravityQuotaGroup]) -> [AntigravityQuotaGroup] {
+        groups.filter { !$0.buckets.isEmpty && !$0.isNativeAGYModelGroup }
+    }
+
+    public static func orderedGroups(_ groups: [AntigravityQuotaGroup]) -> [AntigravityQuotaGroup] {
+        nativeGroupsOnly(groups) + routedGroupsOnly(groups)
+    }
 }
 
 public struct AntigravityQuotaClient: Sendable {
@@ -75,7 +83,7 @@ public struct AntigravityQuotaClient: Sendable {
 
     public func fetch() async throws -> [AntigravityQuotaGroup] {
         let payload: Quotas = try await fetchCommand("usage")
-        return AntigravityQuotaGroup.nativeGroupsOnly(payload.groups)
+        return AntigravityQuotaGroup.orderedGroups(payload.groups)
     }
 
     /// Reuse a live Antigravity endpoint, as Codenotch does. Discovery never starts Antigravity.
@@ -152,7 +160,7 @@ public struct AntigravityQuotaClient: Sendable {
             }
             return buckets.isEmpty ? nil : .init(name: name, buckets: buckets)
         }
-        return AntigravityQuotaGroup.nativeGroupsOnly(decoded)
+        return AntigravityQuotaGroup.orderedGroups(decoded)
     }
 
     private static func commandOutput(_ executable: String, _ arguments: [String]) async throws -> String {

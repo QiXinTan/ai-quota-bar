@@ -550,20 +550,31 @@ final class QuotaStore: ObservableObject {
         true
     }
 
-    var currentAGYReading: AntigravityCache.Reading? {
-        let raw: AntigravityCache.Reading?
+    private var rawAGYReading: AntigravityCache.Reading? {
         switch agyMethod {
         case .desktop:
-            raw = antigravityCache.reading(desktop: true) ?? antigravityCache.reading(desktop: false)
+            antigravityCache.reading(desktop: true) ?? antigravityCache.reading(desktop: false)
         case .command:
-            raw = antigravityCache.reading(desktop: false) ?? antigravityCache.reading(desktop: true)
+            antigravityCache.reading(desktop: false) ?? antigravityCache.reading(desktop: true)
         case .cliPreferred:
-            raw = antigravityCache.freshestReading()
+            antigravityCache.freshestReading()
         }
-        guard let raw else { return nil }
+    }
+
+    /// Native AGY model groups only (e.g. "Gemini Models") used for menu bar, widget, cycle budget, and headline totals.
+    var currentAGYReading: AntigravityCache.Reading? {
+        guard let raw = rawAGYReading else { return nil }
         let nativeGroups = AntigravityQuotaGroup.nativeGroupsOnly(raw.groups)
         guard !nativeGroups.isEmpty else { return nil }
         return AntigravityCache.Reading(groups: nativeGroups, checkedAt: raw.checkedAt, source: raw.source)
+    }
+
+    /// Third-party routed AGY model groups (e.g. "Claude and GPT models") displayed separately in AGY detail views only.
+    var currentAGYRoutedReading: AntigravityCache.Reading? {
+        guard let raw = rawAGYReading else { return nil }
+        let routedGroups = AntigravityQuotaGroup.routedGroupsOnly(raw.groups)
+        guard !routedGroups.isEmpty else { return nil }
+        return AntigravityCache.Reading(groups: routedGroups, checkedAt: raw.checkedAt, source: raw.source)
     }
 
     var isRefreshingCurrentTab: Bool {
@@ -1564,8 +1575,8 @@ final class QuotaStore: ObservableObject {
                 let stale = agyError != nil || now.timeIntervalSince(reading.checkedAt) > 30 * 60
 
                 var tooltipParts = ["Antigravity (\(reading.source) · \(QuotaFormatters.relativeAge(since: reading.checkedAt, now: now)))"]
-                if let f = fiveMin { tooltipParts.append("5 小时最低剩余 \(QuotaFormatters.percent(f))") }
-                if let w = weekMin { tooltipParts.append("每周最低剩余 \(QuotaFormatters.percent(w))") }
+                if let f = fiveMin { tooltipParts.append("Gemini 5 小时剩余 \(QuotaFormatters.percent(f))") }
+                if let w = weekMin { tooltipParts.append("Gemini 每周剩余 \(QuotaFormatters.percent(w))") }
                 if let err = agyError { tooltipParts.append("刷新失败：\(err)") }
 
                 return MenuBarRenderState(

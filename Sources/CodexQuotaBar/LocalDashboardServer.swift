@@ -468,6 +468,7 @@ final class LocalDashboardServer {
             weekly: weekWin,
             extraWindows: [],
             groups: [],
+            routedGroups: [],
             usage: makeUsagePayload(usage, isCustomStart: isCustomStart)
         )
     }
@@ -510,6 +511,7 @@ final class LocalDashboardServer {
             weekly: weekWin,
             extraWindows: extras,
             groups: [],
+            routedGroups: [],
             usage: makeUsagePayload(usage, isCustomStart: isCustomStart)
         )
     }
@@ -523,9 +525,21 @@ final class LocalDashboardServer {
         weekUsage: CycleWindowUsage?
     ) -> ProviderPayload {
         let reading = store.currentAGYReading
+        let routedReading = store.currentAGYRoutedReading
         let groups = (reading?.groups ?? []).map { group -> AGYGroupPayload in
             let fiveB = group.buckets.first { $0.window == "5h" && reading?.isValid($0, now: now) == true }
             let weekB = group.buckets.first { $0.window == "weekly" && reading?.isValid($0, now: now) == true }
+            return AGYGroupPayload(
+                name: group.name,
+                fiveHourRemaining: fiveB?.remainingPercent,
+                fiveHourResetsAt: fiveB?.resetsAt,
+                weeklyRemaining: weekB?.remainingPercent,
+                weeklyResetsAt: weekB?.resetsAt
+            )
+        }
+        let routedGroups = (routedReading?.groups ?? []).map { group -> AGYGroupPayload in
+            let fiveB = group.buckets.first { $0.window == "5h" && routedReading?.isValid($0, now: now) == true }
+            let weekB = group.buckets.first { $0.window == "weekly" && routedReading?.isValid($0, now: now) == true }
             return AGYGroupPayload(
                 name: group.name,
                 fiveHourRemaining: fiveB?.remainingPercent,
@@ -566,6 +580,7 @@ final class LocalDashboardServer {
             weekly: weekWin,
             extraWindows: [],
             groups: groups,
+            routedGroups: routedGroups,
             usage: makeUsagePayload(usage, isCustomStart: isCustomStart)
         )
     }
@@ -754,6 +769,7 @@ final class LocalDashboardServer {
         let weekly: WindowPayload
         let extraWindows: [ExtraWindowPayload]
         let groups: [AGYGroupPayload]
+        let routedGroups: [AGYGroupPayload]
         let usage: UsagePayload
     }
 
