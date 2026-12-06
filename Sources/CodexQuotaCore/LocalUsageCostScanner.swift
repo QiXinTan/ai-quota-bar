@@ -124,6 +124,54 @@ public struct ModelUsageShare: Equatable, Sendable {
     }
 }
 
+/// Separate usage & cost summary for third-party routed models invoked inside Antigravity
+/// (e.g. Claude Opus / Sonnet / GPT-OSS), kept completely isolated from AGY's own native Gemini usage & quota.
+public struct RoutedModelUsageSummary: Equatable, Sendable {
+    public let label: String
+    public let usd: Double
+    public let totalTokens: Int64
+    public let inputTokens: Int64
+    public let cachedTokens: Int64
+    public let outputTokens: Int64
+    public let pricedTokens: Int64
+    public let unpricedTokens: Int64
+    public let requests: Int
+    public let buckets: [UsageChartBucket]
+    public let topModels: [ModelUsageShare]
+
+    public init(
+        label: String,
+        usd: Double,
+        totalTokens: Int64,
+        inputTokens: Int64 = 0,
+        cachedTokens: Int64 = 0,
+        outputTokens: Int64 = 0,
+        pricedTokens: Int64,
+        unpricedTokens: Int64,
+        requests: Int,
+        buckets: [UsageChartBucket] = [],
+        topModels: [ModelUsageShare] = []
+    ) {
+        self.label = label
+        self.usd = usd
+        self.totalTokens = totalTokens
+        self.inputTokens = inputTokens
+        self.cachedTokens = cachedTokens
+        self.outputTokens = outputTokens
+        self.pricedTokens = pricedTokens
+        self.unpricedTokens = unpricedTokens
+        self.requests = requests
+        self.buckets = buckets
+        self.topModels = topModels
+    }
+
+    public var cacheHitRate: Double? {
+        let denom = inputTokens + cachedTokens
+        guard denom > 0 else { return nil }
+        return Double(cachedTokens) / Double(denom)
+    }
+}
+
 public struct ProviderCostSummary: Equatable, Sendable {
     public let provider: CostProvider
     public let range: UsageTimeRange
@@ -137,6 +185,7 @@ public struct ProviderCostSummary: Equatable, Sendable {
     public let requests: Int
     public let buckets: [UsageChartBucket]
     public let topModels: [ModelUsageShare]
+    public let routedUsage: RoutedModelUsageSummary?
     public let periodStart: Date?
     public let periodEnd: Date?
     public let computedAt: Date
@@ -154,6 +203,7 @@ public struct ProviderCostSummary: Equatable, Sendable {
         requests: Int,
         buckets: [UsageChartBucket] = [],
         topModels: [ModelUsageShare] = [],
+        routedUsage: RoutedModelUsageSummary? = nil,
         periodStart: Date? = nil,
         periodEnd: Date? = nil,
         computedAt: Date = Date()
@@ -170,6 +220,7 @@ public struct ProviderCostSummary: Equatable, Sendable {
         self.requests = requests
         self.buckets = buckets
         self.topModels = topModels
+        self.routedUsage = routedUsage
         self.periodStart = periodStart
         self.periodEnd = periodEnd
         self.computedAt = computedAt
@@ -1019,11 +1070,13 @@ public actor LocalUsageCostScanner {
             }
         }
         var events: [UsageEvent] = []
+        var routedEvents: [UsageEvent] = []
         var updates: [String: CachedFile] = [:]
         var timelineCache: [String: AntigravityModelTimeline] = [:]
         // Keep cache bounded cleanly when there are thousands of CLI transcripts.
         let shouldCacheUpdates = files.count <= 256
         var firstTS: TimeInterval?
+        var firstRoutedTS: TimeInterval?
         for item in files {
             try Task.checkCancellation()
             let parsed: [UsageEvent]
@@ -1040,12 +1093,43 @@ public actor LocalUsageCostScanner {
                 }
             }
             for event in parsed where event.timestamp >= cutoff && event.timestamp <= now + 60 {
-                if isThirdPartyModelInAGY(event.model) { continue }
+                if isThirdPartyModelInAGY(event.model) {
+                    routedEvents.append(event)
+                    if firstRoutedTS == nil || event.timestamp < firstRoutedTS! { firstRoutedTS = event.timestamp }
+                    continue
+                }
                 events.append(event)
                 if firstTS == nil || event.timestamp < firstTS! { firstTS = event.timestamp }
             }
         }
-        let effectiveCutoff = range == .all ? alignStartForAllRange(earliest: firstTS, now: now) : cutoff
+        let earliestForAll = firstTS ?? firstRoutedTS
+        let effectiveCutoff = range == .all ? alignStartForAllRange(earliest: earliestForAll, now: now) : cutoff
+        let routedSummary: RoutedModelUsageSummary?
+        if routedEvents.isEmpty {
+            routedSummary = nil
+        } else {
+            let agg = aggregate(
+                provider: .antigravity,
+                range: range,
+                events: routedEvents,
+                cutoff: effectiveCutoff,
+                now: now,
+                earliestEventTimestamp: firstRoutedTS
+            )
+            routedSummary = RoutedModelUsageSummary(
+                label: routedModelLabel(for: routedEvents),
+                usd: agg.usd,
+                totalTokens: agg.totalTokens,
+                inputTokens: agg.inputTokens,
+                cachedTokens: agg.cachedTokens,
+                outputTokens: agg.outputTokens,
+                pricedTokens: agg.pricedTokens,
+                unpricedTokens: agg.unpricedTokens,
+                requests: agg.requests,
+                buckets: agg.buckets,
+                topModels: agg.topModels
+            )
+        }
         return (
             aggregate(
                 provider: .antigravity,
@@ -1053,10 +1137,27 @@ public actor LocalUsageCostScanner {
                 events: events,
                 cutoff: effectiveCutoff,
                 now: now,
-                earliestEventTimestamp: firstTS
+                earliestEventTimestamp: firstTS,
+                routedUsage: routedSummary
             ),
             updates
         )
+    }
+
+    private static func routedModelLabel(for events: [UsageEvent]) -> String {
+        let models = events.compactMap { $0.model?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        guard !models.isEmpty else { return "Opus" }
+        if models.allSatisfy({ $0.contains("opus") }) {
+            return "Opus"
+        }
+        let claudeOnly = models.allSatisfy {
+            $0.hasPrefix("claude") || $0.contains("opus") || $0.contains("sonnet") || $0.contains("haiku") || $0.contains("fable")
+        }
+        if claudeOnly {
+            return models.contains(where: { $0.contains("opus") }) ? "Opus / Claude" : "Claude"
+        }
+        return models.contains(where: { $0.contains("opus") }) ? "Opus / 第三方" : "第三方模型"
     }
 
     /// Excludes third-party models (Claude / Opus / Sonnet / GPT) routed inside Antigravity
@@ -1793,7 +1894,8 @@ public actor LocalUsageCostScanner {
         events: [UsageEvent],
         cutoff: TimeInterval,
         now: TimeInterval,
-        earliestEventTimestamp: TimeInterval? = nil
+        earliestEventTimestamp: TimeInterval? = nil,
+        routedUsage: RoutedModelUsageSummary? = nil
     ) -> ProviderCostSummary {
         var usd: Double = 0
         var totalTokens: Int64 = 0
@@ -1868,6 +1970,7 @@ public actor LocalUsageCostScanner {
             requests: events.count,
             buckets: buckets,
             topModels: Array(topModels),
+            routedUsage: routedUsage,
             periodStart: resolvedStart.map { Date(timeIntervalSince1970: $0) },
             periodEnd: Date(timeIntervalSince1970: now),
             computedAt: Date(timeIntervalSince1970: now)

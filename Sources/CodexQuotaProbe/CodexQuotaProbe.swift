@@ -380,6 +380,18 @@ struct CodexQuotaProbe {
         precondition(result.antigravity.requests == 3)
         precondition(result.antigravity.unpricedTokens == 0)
         precondition(abs(result.antigravity.usd - 0.5325) < 0.0001)
+        precondition(result.antigravity.topModels.allSatisfy { !$0.name.contains("opus") && !$0.name.contains("claude") })
+        guard let agyRouted = result.antigravity.routedUsage else {
+            preconditionFailure("Expected separate AGY routedUsage for Opus")
+        }
+        precondition(agyRouted.label == "Opus")
+        precondition(agyRouted.requests == 1)
+        precondition(agyRouted.totalTokens == 55_000)
+        precondition(abs(agyRouted.usd - 0.375) < 0.0001)
+        precondition(agyRouted.topModels.first?.name == "claude-opus-5-5-medium")
+
+        let agyCycleWindow = try await scanner.scanWindow(.antigravity, start: now.addingTimeInterval(-3600), end: now, force: true)
+        precondition(agyCycleWindow.requests == 3 && abs(agyCycleWindow.usd - 0.5325) < 0.0001)
 
         // Verify .currentCycle & .all ranges across providers
         let cycleRes = try await scanner.scanProvider(.claude, range: .currentCycle, customStart: now.addingTimeInterval(-3600), force: true, now: now)

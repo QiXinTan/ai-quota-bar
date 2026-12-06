@@ -613,7 +613,27 @@ final class LocalDashboardServer {
                 usd: 0, totalTokens: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0,
                 pricedTokens: 0, unpricedTokens: 0, requests: 0, cacheHitRate: nil,
                 periodStart: nil, periodEnd: nil, isCustomStart: isCustomStart,
-                buckets: [], models: []
+                buckets: [], models: [], routedUsage: nil
+            )
+        }
+        let routedPayload = summary.routedUsage.map { routed in
+            RoutedUsagePayload(
+                label: routed.label,
+                usd: routed.usd,
+                totalTokens: routed.totalTokens,
+                inputTokens: routed.inputTokens,
+                cachedTokens: routed.cachedTokens,
+                outputTokens: routed.outputTokens,
+                pricedTokens: routed.pricedTokens,
+                unpricedTokens: routed.unpricedTokens,
+                requests: routed.requests,
+                cacheHitRate: routed.cacheHitRate,
+                buckets: routed.buckets.map {
+                    BucketPayload(label: $0.label, rangeLabel: $0.rangeLabel, usd: $0.usd, tokens: $0.tokens, requests: $0.requests)
+                },
+                models: routed.topModels.map {
+                    ModelPayload(name: $0.name, shortName: $0.shortName, usd: $0.usd, tokens: $0.tokens)
+                }
             )
         }
         return UsagePayload(
@@ -634,7 +654,8 @@ final class LocalDashboardServer {
             },
             models: summary.topModels.map {
                 ModelPayload(name: $0.name, shortName: $0.shortName, usd: $0.usd, tokens: $0.tokens)
-            }
+            },
+            routedUsage: routedPayload
         )
     }
 
@@ -775,6 +796,22 @@ final class LocalDashboardServer {
         let periodStart: Date?
         let periodEnd: Date?
         let isCustomStart: Bool
+        let buckets: [BucketPayload]
+        let models: [ModelPayload]
+        let routedUsage: RoutedUsagePayload?
+    }
+
+    private struct RoutedUsagePayload: Encodable {
+        let label: String
+        let usd: Double
+        let totalTokens: Int64
+        let inputTokens: Int64
+        let cachedTokens: Int64
+        let outputTokens: Int64
+        let pricedTokens: Int64
+        let unpricedTokens: Int64
+        let requests: Int
+        let cacheHitRate: Double?
         let buckets: [BucketPayload]
         let models: [ModelPayload]
     }

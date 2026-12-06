@@ -34,6 +34,7 @@ struct PopoverRootView: View {
     @State private var showingAlarmEditor = false
     @State private var showingWidgetConfig: Bool
     @State private var hoveredBucketIndex: Int?
+    @State private var showingRoutedUsageDetails = false
 
     init(store: QuotaStore, initialPage: PopoverInitialPage = .main, onQuit: @escaping () -> Void) {
         self.store = store
@@ -688,7 +689,9 @@ struct PopoverRootView: View {
                             Text("$0.00")
                                 .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
                                 .foregroundStyle(.secondary)
-                            Text("\(store.selectedUsageRange.detailTitle)无使用记录")
+                            Text(activeProvider == .agy && summary.routedUsage != nil
+                                ? "自有模型\(store.selectedUsageRange.detailTitle)无使用记录"
+                                : "\(store.selectedUsageRange.detailTitle)无使用记录")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.tertiary)
                         }
@@ -758,6 +761,85 @@ struct PopoverRootView: View {
                         }
                         Spacer(minLength: 0)
                     }
+                }
+
+                // Separate Routed Third-Party Model Stats (e.g. Opus inside AGY)
+                if let routed = summary.routedUsage, routed.requests > 0 {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Divider().opacity(0.32)
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                showingRoutedUsageDetails.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(Color(red: 0.90, green: 0.50, blue: 0.35))
+                                    .frame(width: 6, height: 6)
+                                Text("\(routed.label) 单独统计")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+
+                                Spacer(minLength: 4)
+
+                                HStack(spacing: 4) {
+                                    Text(routed.pricedTokens > 0
+                                        ? QuotaFormatters.usd(routed.usd)
+                                        : QuotaFormatters.compactTokens(routed.totalTokens))
+                                        .fontWeight(.semibold)
+                                        .foregroundStyle(.primary.opacity(0.86))
+                                    Text("· \(QuotaFormatters.compactTokens(routed.totalTokens))")
+                                        .foregroundStyle(.secondary)
+                                    Text("· \(QuotaFormatters.groupedInteger(Int64(routed.requests)))次")
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .font(.system(size: 10.5).monospacedDigit())
+
+                                Image(systemName: showingRoutedUsageDetails ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("单独统计在 AGY 内调用的第三方模型，不计入上方 AGY 主用量与剩余额度")
+
+                        if showingRoutedUsageDetails {
+                            HStack(spacing: 6) {
+                                Text("不计入 AGY 主用量与剩余额度")
+                                    .foregroundStyle(.tertiary)
+                                if let cacheRate = routed.cacheHitRate, routed.totalTokens > 0 {
+                                    Text("· 缓存 \(Int((cacheRate * 100).rounded()))%")
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .font(.system(size: 9.5).monospacedDigit())
+
+                            if !routed.topModels.isEmpty {
+                                HStack(spacing: 6) {
+                                    ForEach(Array(routed.topModels.prefix(3).enumerated()), id: \.offset) { _, model in
+                                        HStack(spacing: 4) {
+                                            Text(model.shortName)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                            Text(model.usd > 0 ? QuotaFormatters.usd(model.usd) : QuotaFormatters.compactTokens(model.tokens))
+                                                .fontWeight(.medium)
+                                                .foregroundStyle(.primary.opacity(0.85))
+                                        }
+                                        .font(.system(size: 10).monospacedDigit())
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Color(red: 0.90, green: 0.50, blue: 0.35).opacity(0.11)))
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
                 }
             } else if store.selectedUsageRange == .currentCycle && store.currentCycleBounds(for: activeProvider) == nil {
                 HStack(spacing: 8) {

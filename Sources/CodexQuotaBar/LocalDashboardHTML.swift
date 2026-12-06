@@ -1285,6 +1285,7 @@ enum LocalDashboardHTML {
     const u = p.usage || {};
     const buckets = u.buckets || [];
     const models = u.models || [];
+    const routed = u.routedUsage && u.routedUsage.requests > 0 ? u.routedUsage : null;
     const rangeLabel = (RANGES.find(r => r.id === state.range) || RANGES[0]).label;
     const useTokens = u.pricedTokens === 0 && u.totalTokens > 0;
     const peak = Math.max(...buckets.map(b => useTokens ? b.tokens : b.usd), 0.0001);
@@ -1373,7 +1374,7 @@ enum LocalDashboardHTML {
       <section class="two-col">
         <div class="card">
           <div class="section-head">
-            <div class="section-title">${esc(p.shortTitle)} · ${rangeLabel}用量估算</div>
+            <div class="section-title">${esc(p.shortTitle)} · ${rangeLabel}用量估算${p.id === 'agy' ? '（自有模型）' : ''}</div>
             <span class="section-sub mono">悬停柱子实时查看分时段金额</span>
           </div>
 
@@ -1446,11 +1447,11 @@ enum LocalDashboardHTML {
       <!-- Full Model Breakdown -->
       <section class="card">
         <div class="section-head">
-          <div class="section-title">${esc(p.shortTitle)} · 模型明细分布</div>
+          <div class="section-title">${esc(p.shortTitle)} · ${p.id === 'agy' ? '自有模型明细分布' : '模型明细分布'}</div>
           <span class="section-sub mono">共 ${models.length} 个模型</span>
         </div>
         ${models.length === 0
-          ? `<div class="empty-state">${rangeLabel}暂无模型消费明细</div>`
+          ? `<div class="empty-state">${rangeLabel}暂无${p.id === 'agy' ? '自有模型' : '模型'}消费明细</div>`
           : `<div class="model-list">
               ${models.map(m => {
                 const share = (u.usd || 0) > 0 ? Math.round((m.usd / u.usd) * 100) : 0;
@@ -1469,8 +1470,94 @@ enum LocalDashboardHTML {
             </div>`}
       </section>
 
+      ${routed ? renderRoutedUsageSection(routed, rangeLabel) : ''}
+
       ${renderFooterHTML(data)}
     `;
+  }
+
+  function renderRoutedUsageSection(r, rangeLabel) {
+    const rAccent = '#E6804D';
+    const rAccent2 = '#F59E0B';
+    const rBuckets = r.buckets || [];
+    const rModels = r.models || [];
+    const rUseTokens = r.pricedTokens === 0 && r.totalTokens > 0;
+    const rPeak = Math.max(...rBuckets.map(b => rUseTokens ? b.tokens : b.usd), 0.0001);
+    const rMaxModelUSD = Math.max(...rModels.map(m => m.usd), 0.0001);
+    return `
+      <!-- Separate Routed Third-Party Model Stats (e.g. Opus inside AGY) -->
+      <section class="card" style="border-color:rgba(230,128,77,0.32);">
+        <div class="section-head">
+          <div class="section-title">
+            <span class="provider-orb" style="background:${rAccent};box-shadow:0 0 10px ${rAccent}88"></span>
+            <span>${esc(r.label)} · ${rangeLabel}单独统计</span>
+            <span class="pill" style="color:${rAccent};border-color:rgba(230,128,77,0.38);">不计入 AGY 主用量与剩余额度</span>
+          </div>
+          <span class="section-sub mono">仅统计在 AGY 内调用的第三方模型</span>
+        </div>
+
+        <div class="two-col" style="margin-top:8px;">
+          <div>
+            <div class="chart-hero">
+              <div>
+                <div class="hero-usd mono" id="pRoutedHeroVal">${rUseTokens ? fmtTokens(r.totalTokens || 0) : fmtUSD(r.usd || 0)}</div>
+                <div class="hero-sub mono" id="pRoutedHeroSub">${esc(r.label)} 独立成本估算</div>
+              </div>
+              <div class="hero-stats mono" id="pRoutedHeroStats">
+                <div>Token <strong>${fmtTokens(r.totalTokens || 0)}</strong></div>
+                <div>${fmtInt(r.requests || 0)} 次${r.cacheHitRate != null ? ` · 缓存 ${Math.round(r.cacheHitRate * 100)}%` : ''}</div>
+              </div>
+            </div>
+
+            <div class="bar-chart" id="pRoutedBarChart" style="height:120px;">
+              ${rBuckets.map((b, i) => {
+                const val = rUseTokens ? b.tokens : b.usd;
+                const h = val > 0 ? Math.max(8, Math.round((val / rPeak) * 108)) : 0;
+                return `
+                  <div class="bar-col" data-bidx="${i}">
+                    ${val > 0
+                      ? `<div class="bar-stack"><div class="bar-fill" style="height:${h}px;background:linear-gradient(180deg,${rAccent2},${rAccent})"></div></div>`
+                      : `<div class="bar-empty"></div>`}
+                  </div>`;
+              }).join('')}
+            </div>
+
+            <div class="chart-axis mono">
+              <span>${esc(rBuckets[0]?.label || '')}</span>
+              <span id="pRoutedAxisMid" style="color:var(--text-secondary)">${rBuckets.length > 0 ? '悬停柱子查看分时段用量' : '暂无记录'}</span>
+              <span>${esc(rBuckets[rBuckets.length - 1]?.label || '')}</span>
+            </div>
+          </div>
+
+          <div style="display:flex;flex-direction:column;justify-content:space-between;gap:12px;">
+            <div>
+              <div style="font-size:12px;font-weight:700;color:var(--text-secondary);margin-bottom:10px;">单独模型明细（共 ${rModels.length} 个）</div>
+              <div class="model-list">
+                ${rModels.map(m => {
+                  const share = (r.usd || 0) > 0 ? Math.round((m.usd / r.usd) * 100) : 0;
+                  const barW = Math.max(4, (m.usd / rMaxModelUSD) * 100);
+                  return `
+                    <div class="model-row">
+                      <div class="model-name-wrap">
+                        <span class="seg-dot" style="background:${rAccent}"></span>
+                        <span class="model-name" title="${esc(m.name)}">${esc(m.name)}</span>
+                      </div>
+                      <div class="model-bar-track"><div class="model-bar-fill" style="width:${barW.toFixed(1)}%;background:linear-gradient(90deg,${rAccent},${rAccent2})"></div></div>
+                      <div class="model-usd mono">${fmtUSD(m.usd)}</div>
+                      <div class="model-tok mono">${fmtTokens(m.tokens)} · ${share}%</div>
+                    </div>`;
+                }).join('')}
+              </div>
+            </div>
+
+            <div style="padding-top:10px;border-top:1px solid var(--border);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--text-secondary);" class="mono">
+              <span>输入 ${fmtTokens(r.inputTokens || 0)}</span>
+              <span>缓存 ${fmtTokens(r.cachedTokens || 0)}</span>
+              <span>输出 ${fmtTokens(r.outputTokens || 0)}</span>
+            </div>
+          </div>
+        </div>
+      </section>`;
   }
 
   function renderLargeQuotaCard(title, win, a, b) {
@@ -1508,40 +1595,77 @@ enum LocalDashboardHTML {
       };
     }
 
-    const chart = document.getElementById('pBarChart');
-    if (!chart) return;
     const u = p.usage || {};
-    const buckets = u.buckets || [];
-    const useTokens = u.pricedTokens === 0 && u.totalTokens > 0;
-    const heroVal = document.getElementById('pHeroVal');
-    const heroSub = document.getElementById('pHeroSub');
-    const heroStats = document.getElementById('pHeroStats');
-    const axisMid = document.getElementById('pAxisMid');
-    const defaultSub = heroSub.textContent;
-    const defaultStats = heroStats.innerHTML;
+    const chart = document.getElementById('pBarChart');
+    if (chart) {
+      const buckets = u.buckets || [];
+      const useTokens = u.pricedTokens === 0 && u.totalTokens > 0;
+      const heroVal = document.getElementById('pHeroVal');
+      const heroSub = document.getElementById('pHeroSub');
+      const heroStats = document.getElementById('pHeroStats');
+      const axisMid = document.getElementById('pAxisMid');
+      const defaultSub = heroSub.textContent;
+      const defaultStats = heroStats.innerHTML;
 
-    chart.querySelectorAll('.bar-col').forEach(col => {
-      col.onmouseenter = () => {
-        const b = buckets[Number(col.dataset.bidx)];
-        if (!b) return;
-        chart.classList.add('has-hover');
-        chart.querySelectorAll('.bar-col').forEach(c => c.classList.toggle('hovered', c === col));
-        heroVal.textContent = useTokens ? fmtTokens(b.tokens) : fmtUSD(b.usd);
-        heroVal.style.color = p.accent;
-        heroSub.textContent = b.rangeLabel;
-        heroStats.innerHTML = `<div>Token <strong>${fmtTokens(b.tokens)}</strong></div><div><strong>${fmtInt(b.requests)} 次请求</strong></div>`;
-        axisMid.textContent = `${b.rangeLabel} ｜ ${fmtUSD(b.usd)} · ${fmtTokens(b.tokens)}`;
+      chart.querySelectorAll('.bar-col').forEach(col => {
+        col.onmouseenter = () => {
+          const b = buckets[Number(col.dataset.bidx)];
+          if (!b) return;
+          chart.classList.add('has-hover');
+          chart.querySelectorAll('.bar-col').forEach(c => c.classList.toggle('hovered', c === col));
+          heroVal.textContent = useTokens ? fmtTokens(b.tokens) : fmtUSD(b.usd);
+          heroVal.style.color = p.accent;
+          heroSub.textContent = b.rangeLabel;
+          heroStats.innerHTML = `<div>Token <strong>${fmtTokens(b.tokens)}</strong></div><div><strong>${fmtInt(b.requests)} 次请求</strong></div>`;
+          axisMid.textContent = `${b.rangeLabel} ｜ ${fmtUSD(b.usd)} · ${fmtTokens(b.tokens)}`;
+        };
+      });
+      chart.onmouseleave = () => {
+        chart.classList.remove('has-hover');
+        chart.querySelectorAll('.bar-col').forEach(c => c.classList.remove('hovered'));
+        heroVal.textContent = useTokens ? fmtTokens(u.totalTokens || 0) : fmtUSD(u.usd || 0);
+        heroVal.style.color = '';
+        heroSub.textContent = defaultSub;
+        heroStats.innerHTML = defaultStats;
+        axisMid.textContent = buckets.length > 0 ? '悬停任意柱子查看明细' : '暂无记录';
       };
-    });
-    chart.onmouseleave = () => {
-      chart.classList.remove('has-hover');
-      chart.querySelectorAll('.bar-col').forEach(c => c.classList.remove('hovered'));
-      heroVal.textContent = useTokens ? fmtTokens(u.totalTokens || 0) : fmtUSD(u.usd || 0);
-      heroVal.style.color = '';
-      heroSub.textContent = defaultSub;
-      heroStats.innerHTML = defaultStats;
-      axisMid.textContent = buckets.length > 0 ? '悬停任意柱子查看明细' : '暂无记录';
-    };
+    }
+
+    const rChart = document.getElementById('pRoutedBarChart');
+    const r = u.routedUsage;
+    if (rChart && r) {
+      const rBuckets = r.buckets || [];
+      const rUseTokens = r.pricedTokens === 0 && r.totalTokens > 0;
+      const rVal = document.getElementById('pRoutedHeroVal');
+      const rSub = document.getElementById('pRoutedHeroSub');
+      const rStats = document.getElementById('pRoutedHeroStats');
+      const rAxisMid = document.getElementById('pRoutedAxisMid');
+      const rDefaultSub = rSub.textContent;
+      const rDefaultStats = rStats.innerHTML;
+
+      rChart.querySelectorAll('.bar-col').forEach(col => {
+        col.onmouseenter = () => {
+          const b = rBuckets[Number(col.dataset.bidx)];
+          if (!b) return;
+          rChart.classList.add('has-hover');
+          rChart.querySelectorAll('.bar-col').forEach(c => c.classList.toggle('hovered', c === col));
+          rVal.textContent = rUseTokens ? fmtTokens(b.tokens) : fmtUSD(b.usd);
+          rVal.style.color = '#E6804D';
+          rSub.textContent = b.rangeLabel;
+          rStats.innerHTML = `<div>Token <strong>${fmtTokens(b.tokens)}</strong></div><div><strong>${fmtInt(b.requests)} 次请求</strong></div>`;
+          rAxisMid.textContent = `${b.rangeLabel} ｜ ${fmtUSD(b.usd)} · ${fmtTokens(b.tokens)}`;
+        };
+      });
+      rChart.onmouseleave = () => {
+        rChart.classList.remove('has-hover');
+        rChart.querySelectorAll('.bar-col').forEach(c => c.classList.remove('hovered'));
+        rVal.textContent = rUseTokens ? fmtTokens(r.totalTokens || 0) : fmtUSD(r.usd || 0);
+        rVal.style.color = '';
+        rSub.textContent = rDefaultSub;
+        rStats.innerHTML = rDefaultStats;
+        rAxisMid.textContent = rBuckets.length > 0 ? '悬停柱子查看分时段用量' : '暂无记录';
+      };
+    }
   }
 
   // MARK: - External AI / Harness Hub
