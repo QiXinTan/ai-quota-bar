@@ -551,14 +551,19 @@ final class QuotaStore: ObservableObject {
     }
 
     var currentAGYReading: AntigravityCache.Reading? {
+        let raw: AntigravityCache.Reading?
         switch agyMethod {
         case .desktop:
-            return antigravityCache.reading(desktop: true) ?? antigravityCache.reading(desktop: false)
+            raw = antigravityCache.reading(desktop: true) ?? antigravityCache.reading(desktop: false)
         case .command:
-            return antigravityCache.reading(desktop: false) ?? antigravityCache.reading(desktop: true)
+            raw = antigravityCache.reading(desktop: false) ?? antigravityCache.reading(desktop: true)
         case .cliPreferred:
-            return antigravityCache.freshestReading()
+            raw = antigravityCache.freshestReading()
         }
+        guard let raw else { return nil }
+        let nativeGroups = AntigravityQuotaGroup.nativeGroupsOnly(raw.groups)
+        guard !nativeGroups.isEmpty else { return nil }
+        return AntigravityCache.Reading(groups: nativeGroups, checkedAt: raw.checkedAt, source: raw.source)
     }
 
     var isRefreshingCurrentTab: Bool {

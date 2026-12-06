@@ -107,9 +107,9 @@ struct CodexQuotaProbe {
         precondition(apiSnapshot.weeklyWindowStart == Date(timeIntervalSince1970: 1_800_000_000))
         precondition(apiSnapshot.remainingCredits == 42.5)
 
-        let localAGY = Data(#"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"window":"5h","remaining":{"case":"remainingFraction","value":0.75}},{"window":"weekly","remainingFraction":0,"disabled":true}]}]}}"#.utf8)
+        let localAGY = Data(#"{"response":{"groups":[{"displayName":"Gemini Models","buckets":[{"window":"5h","remaining":{"case":"remainingFraction","value":0.75}},{"window":"weekly","remainingFraction":0,"disabled":true}]},{"displayName":"Claude and GPT models","buckets":[{"window":"5h","remainingFraction":0.0},{"window":"weekly","remainingFraction":0.5}]}]}}"#.utf8)
         let groups = AntigravityQuotaClient.decodeRunningQuota(localAGY)
-        precondition(groups.first?.name == "Gemini Models" && groups.first?.buckets.count == 1)
+        precondition(groups.count == 1 && groups.first?.name == "Gemini Models" && groups.first?.buckets.count == 1)
         precondition(groups.first?.buckets.first?.remainingPercent == 75)
 
         let accountNow = Date(timeIntervalSince1970: 1_800_000_000)
@@ -348,6 +348,7 @@ struct CodexQuotaProbe {
         let agyJSONL = """
         {"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"\(ts)","model":"gemini-4-neon-xhigh","input_tokens":10000,"cache_read_tokens":100000,"output_tokens":1000}
         {"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"\(ts)","model":"gemini-4-neon-xhigh","input_tokens":10000,"cache_read_tokens":100000,"output_tokens":2000}
+        {"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"\(ts)","model":"claude-opus-5-5-medium","input_tokens":50000,"cache_read_tokens":0,"output_tokens":5000}
         """
         try agyJSONL.write(to: agyDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
 

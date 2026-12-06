@@ -1325,7 +1325,7 @@ enum LocalDashboardHTML {
       </section>
 
       <!-- Quota Rings Section -->
-      ${p.id === 'agy' && (p.groups || []).length > 0 ? `
+      ${p.id === 'agy' && (p.groups || []).length > 1 ? `
         <section class="equal-two">
           ${p.groups.map(g => `
             <div class="card">

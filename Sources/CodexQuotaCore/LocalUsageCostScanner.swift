@@ -510,6 +510,7 @@ public actor LocalUsageCostScanner {
                     }
                 }
                 for event in parsed where event.timestamp >= start && event.timestamp <= end + 60 {
+                    if isThirdPartyModelInAGY(event.model) { continue }
                     let tokens = event.uncachedInput + event.cachedInput + event.output
                     requests += 1
                     totalTokens += tokens
@@ -1039,6 +1040,7 @@ public actor LocalUsageCostScanner {
                 }
             }
             for event in parsed where event.timestamp >= cutoff && event.timestamp <= now + 60 {
+                if isThirdPartyModelInAGY(event.model) { continue }
                 events.append(event)
                 if firstTS == nil || event.timestamp < firstTS! { firstTS = event.timestamp }
             }
@@ -1055,6 +1057,21 @@ public actor LocalUsageCostScanner {
             ),
             updates
         )
+    }
+
+    /// Excludes third-party models (Claude / Opus / Sonnet / GPT) routed inside Antigravity
+    /// so AGY usage and cost exclusively reflect AGY's own Gemini models.
+    private static func isThirdPartyModelInAGY(_ model: String?) -> Bool {
+        guard let lower = model?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !lower.isEmpty else { return false }
+        if lower.hasPrefix("gemini") { return false }
+        return lower.hasPrefix("claude")
+            || lower.contains("opus")
+            || lower.contains("sonnet")
+            || lower.contains("haiku")
+            || lower.contains("fable")
+            || lower.hasPrefix("gpt")
+            || lower.hasPrefix("openai")
     }
 
     // MARK: - Fast POSIX Directory Scanners

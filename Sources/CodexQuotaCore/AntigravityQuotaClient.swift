@@ -19,6 +19,21 @@ public struct AntigravityQuotaGroup: Codable, Equatable, Sendable {
             resetTime.flatMap(QuotaFormatters.parseISO8601)
         }
     }
+
+    /// True when this quota group belongs to AGY's own native models (e.g. "Gemini Models"),
+    /// excluding third-party routed model groups such as "Claude and GPT models" / Opus / Sonnet / GPT.
+    public var isNativeAGYModelGroup: Bool {
+        let lower = name.lowercased()
+        if lower.contains("gemini") || lower.contains("antigravity") || lower.contains("agy") {
+            return true
+        }
+        let thirdPartyKeywords = ["claude", "opus", "sonnet", "haiku", "fable", "anthropic", "gpt", "openai", "codex"]
+        return !thirdPartyKeywords.contains { lower.contains($0) }
+    }
+
+    public static func nativeGroupsOnly(_ groups: [AntigravityQuotaGroup]) -> [AntigravityQuotaGroup] {
+        groups.filter { !$0.buckets.isEmpty && $0.isNativeAGYModelGroup }
+    }
 }
 
 public struct AntigravityQuotaClient: Sendable {
@@ -60,7 +75,7 @@ public struct AntigravityQuotaClient: Sendable {
 
     public func fetch() async throws -> [AntigravityQuotaGroup] {
         let payload: Quotas = try await fetchCommand("usage")
-        return payload.groups.filter { !$0.buckets.isEmpty }
+        return AntigravityQuotaGroup.nativeGroupsOnly(payload.groups)
     }
 
     /// Reuse a live Antigravity endpoint, as Codenotch does. Discovery never starts Antigravity.
@@ -121,7 +136,7 @@ public struct AntigravityQuotaClient: Sendable {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
         let envelope = (root["response"] ?? root["summary"]) as? [String: Any] ?? root
         let groups = (envelope["groups"] ?? envelope["quotaGroups"]) as? [[String: Any]] ?? []
-        return groups.compactMap { group in
+        let decoded: [AntigravityQuotaGroup] = groups.compactMap { group in
             let name = (group["displayName"] ?? group["name"]) as? String ?? ""
             guard !name.isEmpty, let records = group["buckets"] as? [[String: Any]] else { return nil }
             let buckets = records.compactMap { record -> AntigravityQuotaGroup.Bucket? in
@@ -137,6 +152,7 @@ public struct AntigravityQuotaClient: Sendable {
             }
             return buckets.isEmpty ? nil : .init(name: name, buckets: buckets)
         }
+        return AntigravityQuotaGroup.nativeGroupsOnly(decoded)
     }
 
     private static func commandOutput(_ executable: String, _ arguments: [String]) async throws -> String {
