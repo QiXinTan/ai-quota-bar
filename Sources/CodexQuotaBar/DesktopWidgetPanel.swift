@@ -663,7 +663,7 @@ private struct DesktopWidgetView: View {
                 )
             }
             let pct = store.currentAGYReading.flatMap { reading -> Double? in
-                reading.groups.flatMap(\.buckets)
+                reading.groups.flatMap(\.activeBuckets)
                     .filter { $0.window == "weekly" && reading.isValid($0, now: now) }
                     .compactMap(\.remainingPercent).min()
             }
@@ -682,7 +682,7 @@ private struct DesktopWidgetView: View {
                 )
             }
             let pct = store.currentAGYReading.flatMap { reading -> Double? in
-                reading.groups.flatMap(\.buckets)
+                reading.groups.flatMap(\.activeBuckets)
                     .filter { $0.window == "5h" && reading.isValid($0, now: now) }
                     .compactMap(\.remainingPercent).min()
             }
@@ -702,7 +702,7 @@ private struct DesktopWidgetView: View {
                     return store.claudeSnapshot?.allModels(.fiveHours, at: now)?.remainingPercent
                 case .agy:
                     guard let reading = store.currentAGYReading else { return nil }
-                    return reading.groups.flatMap(\.buckets)
+                    return reading.groups.flatMap(\.activeBuckets)
                         .filter { $0.window == "5h" && reading.isValid($0, now: now) }
                         .compactMap(\.remainingPercent).min()
                 }

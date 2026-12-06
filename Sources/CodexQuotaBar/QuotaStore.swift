@@ -339,6 +339,7 @@ final class QuotaStore: ObservableObject {
 
     // Per-quota-cycle local spend & user budget configurations
     @Published private(set) var cycleUsages: [CycleKey: CycleWindowUsage] = [:]
+    @Published private(set) var agyRoutedCycleUsages: [StatusQuotaPeriod: CycleWindowUsage] = [:]
     @Published private(set) var cycleBudgets: [String: CycleBudgetConfig] = [:]
 
     // User-configurable reminder alarms
@@ -601,10 +602,10 @@ final class QuotaStore: ObservableObject {
             return target.map { claudeShowUsed ? $0.usedPercent : $0.remainingPercent }
         case .agy:
             guard let reading = currentAGYReading else { return nil }
-            let five = reading.groups.flatMap(\.buckets)
+            let five = reading.groups.flatMap(\.activeBuckets)
                 .filter { $0.window == "5h" && reading.isValid($0, now: now) }
                 .compactMap(\.remainingPercent).min()
-            let week = reading.groups.flatMap(\.buckets)
+            let week = reading.groups.flatMap(\.activeBuckets)
                 .filter { $0.window == "weekly" && reading.isValid($0, now: now) }
                 .compactMap(\.remainingPercent).min()
             return period == .fiveHours ? (five ?? week) : (week ?? five)
@@ -1160,7 +1161,7 @@ final class QuotaStore: ObservableObject {
         case .agy:
             let targetWindow = period == .fiveHours ? "5h" : "weekly"
             resetsAt = currentAGYReading?.groups
-                .flatMap(\.buckets)
+                .flatMap(\.activeBuckets)
                 .filter { $0.window == targetWindow }
                 .compactMap(\.resetsAt)
                 .filter { $0 > now }
@@ -1220,12 +1221,44 @@ final class QuotaStore: ObservableObject {
         )
     }
 
+    func agyRoutedCycleBounds(period: StatusQuotaPeriod, now: Date = Date()) -> (start: Date, resetsAt: Date?)? {
+        guard let reading = currentAGYRoutedReading, !reading.groups.isEmpty else { return nil }
+        let duration: TimeInterval = period == .fiveHours ? 5 * 60 * 60 : 7 * 24 * 60 * 60
+        let targetWindow = period == .fiveHours ? "5h" : "weekly"
+        let resetsAt = reading.groups
+            .flatMap(\.buckets)
+            .filter { $0.window == targetWindow }
+            .compactMap(\.resetsAt)
+            .filter { $0 > now }
+            .min()
+        if let resetsAt {
+            let start = resetsAt.addingTimeInterval(-duration)
+            if start <= now { return (start, resetsAt) }
+        }
+        return (now.addingTimeInterval(-duration), resetsAt)
+    }
+
+    func agyRoutedCycleNote(period: StatusQuotaPeriod, bucket: AntigravityQuotaGroup.Bucket?) -> String? {
+        guard let usage = agyRoutedCycleUsages[period] else { return nil }
+        if bucket?.isActive == true,
+           let rem = bucket?.remainingPercent {
+            let usedPct = max(0, min(100, 100 - rem))
+            if usedPct >= 2.0, usedPct < 99.5, usage.usd > 0.01 {
+                let implied = usage.usd / (usedPct / 100.0)
+                return "\(QuotaFormatters.usd(usage.usd)) / ~\(QuotaFormatters.usd(implied))"
+            }
+        }
+        return "已用 \(QuotaFormatters.usd(usage.usd))"
+    }
+
     func loadCycleUsagesForSelectedProvider(force: Bool) {
         let provider = selectedTabProvider
         let now = Date()
         let fiveBounds = cycleWindowBounds(for: provider, period: .fiveHours, now: now)
         let weekBounds = cycleWindowBounds(for: provider, period: .weekly, now: now)
-        guard fiveBounds != nil || weekBounds != nil else { return }
+        let routedFiveBounds = provider == .agy ? agyRoutedCycleBounds(period: .fiveHours, now: now) : nil
+        let routedWeekBounds = provider == .agy ? agyRoutedCycleBounds(period: .weekly, now: now) : nil
+        guard fiveBounds != nil || weekBounds != nil || routedFiveBounds != nil || routedWeekBounds != nil else { return }
 
         activeCycleTask?.cancel()
         activeCycleTask = Task { [weak self, costScanner] in
@@ -1242,6 +1275,22 @@ final class QuotaStore: ObservableObject {
                     provider.costProvider, start: weekBounds.start, end: now, ttl: 60, force: force
                 ), !Task.isCancelled {
                     self?.cycleUsages[CycleKey(provider: provider, period: .weekly)] = usage
+                }
+            }
+            guard !Task.isCancelled else { return }
+            if let routedFiveBounds {
+                if let usage = try? await costScanner.scanWindow(
+                    .antigravity, start: routedFiveBounds.start, end: now, ttl: 60, force: force, routedOnly: true
+                ), !Task.isCancelled {
+                    self?.agyRoutedCycleUsages[.fiveHours] = usage
+                }
+            }
+            guard !Task.isCancelled else { return }
+            if let routedWeekBounds {
+                if let usage = try? await costScanner.scanWindow(
+                    .antigravity, start: routedWeekBounds.start, end: now, ttl: 60, force: force, routedOnly: true
+                ), !Task.isCancelled {
+                    self?.agyRoutedCycleUsages[.weekly] = usage
                 }
             }
         }
@@ -1562,10 +1611,10 @@ final class QuotaStore: ObservableObject {
 
         case .agy:
             if let reading = currentAGYReading {
-                let fiveMin = reading.groups.flatMap(\.buckets)
+                let fiveMin = reading.groups.flatMap(\.activeBuckets)
                     .filter { $0.window == "5h" && reading.isValid($0, now: now) }
                     .compactMap(\.remainingPercent).min()
-                let weekMin = reading.groups.flatMap(\.buckets)
+                let weekMin = reading.groups.flatMap(\.activeBuckets)
                     .filter { $0.window == "weekly" && reading.isValid($0, now: now) }
                     .compactMap(\.remainingPercent).min()
                 let fiveRem = fiveMin.map { $0 / 100.0 }

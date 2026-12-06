@@ -107,14 +107,16 @@ struct CodexQuotaProbe {
         precondition(apiSnapshot.weeklyWindowStart == Date(timeIntervalSince1970: 1_800_000_000))
         precondition(apiSnapshot.remainingCredits == 42.5)
 
-        let localAGY = Data(#"{"response":{"groups":[{"displayName":"Claude and GPT models","buckets":[{"window":"5h","remainingFraction":0.0},{"window":"weekly","remainingFraction":0.5}]},{"displayName":"Gemini Models","buckets":[{"window":"5h","remaining":{"case":"remainingFraction","value":0.75}},{"window":"weekly","remainingFraction":0,"disabled":true}]}]}}"#.utf8)
+        let localAGY = Data(#"{"response":{"groups":[{"displayName":"Claude and GPT models","buckets":[{"window":"5h","remainingFraction":1.0,"disabled":true},{"window":"weekly","remainingFraction":0.0}]},{"displayName":"Gemini Models","buckets":[{"window":"5h","remaining":{"case":"remainingFraction","value":0.75}},{"window":"weekly","remainingFraction":0,"disabled":true}]}]}}"#.utf8)
         let groups = AntigravityQuotaClient.decodeRunningQuota(localAGY)
         precondition(groups.count == 2 && groups[0].name == "Gemini Models" && groups[1].name == "Claude and GPT models")
         let nativeGroups = AntigravityQuotaGroup.nativeGroupsOnly(groups)
         let routedGroups = AntigravityQuotaGroup.routedGroupsOnly(groups)
-        precondition(nativeGroups.count == 1 && nativeGroups.first?.name == "Gemini Models" && nativeGroups.first?.buckets.count == 1)
-        precondition(nativeGroups.first?.buckets.first?.remainingPercent == 75)
-        precondition(routedGroups.count == 1 && routedGroups.first?.name == "Claude and GPT models" && routedGroups.first?.buckets.count == 2)
+        precondition(nativeGroups.count == 1 && nativeGroups.first?.name == "Gemini Models")
+        precondition(nativeGroups.first?.activeBuckets.count == 1 && nativeGroups.first?.activeBuckets.first?.remainingPercent == 75)
+        precondition(routedGroups.count == 1 && routedGroups.first?.name == "Claude and GPT models")
+        precondition(routedGroups.first?.buckets.count == 2 && routedGroups.first?.buckets.first(where: { $0.window == "5h" })?.isDisabled == true)
+        precondition(routedGroups.first?.activeBuckets.count == 1 && routedGroups.first?.activeBuckets.first?.window == "weekly")
 
         let accountNow = Date(timeIntervalSince1970: 1_800_000_000)
         let threeDays: TimeInterval = 3 * 24 * 60 * 60
@@ -396,6 +398,8 @@ struct CodexQuotaProbe {
 
         let agyCycleWindow = try await scanner.scanWindow(.antigravity, start: now.addingTimeInterval(-3600), end: now, force: true)
         precondition(agyCycleWindow.requests == 3 && abs(agyCycleWindow.usd - 0.5325) < 0.0001)
+        let agyRoutedWindow = try await scanner.scanWindow(.antigravity, start: now.addingTimeInterval(-3600), end: now, force: true, routedOnly: true)
+        precondition(agyRoutedWindow.requests == 1 && abs(agyRoutedWindow.usd - 0.375) < 0.0001)
 
         // Verify .currentCycle & .all ranges across providers
         let cycleRes = try await scanner.scanProvider(.claude, range: .currentCycle, customStart: now.addingTimeInterval(-3600), force: true, now: now)

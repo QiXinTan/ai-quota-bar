@@ -537,10 +537,10 @@ struct PopoverRootView: View {
                     }
 
                     // Compact cycle budget summary bar for AGY native Gemini models only (clickable to edit 5h & weekly limits)
-                    let fiveMin = reading.groups.flatMap(\.buckets)
+                    let fiveMin = reading.groups.flatMap(\.activeBuckets)
                         .filter { $0.window == "5h" && reading.isValid($0, now: now) }
                         .compactMap(\.remainingPercent).min()
-                    let weekMin = reading.groups.flatMap(\.buckets)
+                    let weekMin = reading.groups.flatMap(\.activeBuckets)
                         .filter { $0.window == "weekly" && reading.isValid($0, now: now) }
                         .compactMap(\.remainingPercent).min()
                     let fiveCycle = store.cyclePresentation(
@@ -579,14 +579,29 @@ struct PopoverRootView: View {
                 if let routed = routedReading, !routed.groups.isEmpty {
                     ForEach(routed.groups, id: \.name) { group in
                         let valid = group.buckets.filter { routed.isValid($0, now: now) }
-                        let five = valid.first { $0.window == "5h" }
                         let week = valid.first { $0.window == "weekly" }
+                        let fiveRaw = valid.first { $0.window == "5h" }
+                        let five: AntigravityQuotaGroup.Bucket? = {
+                            if let fiveRaw { return fiveRaw }
+                            if let week, (week.remainingPercent ?? 100) <= 0.0001 {
+                                return AntigravityQuotaGroup.Bucket(
+                                    name: "Five Hour Limit Remaining",
+                                    window: "5h",
+                                    remainingFraction: 1,
+                                    resetTime: nil,
+                                    isDisabled: true
+                                )
+                            }
+                            return nil
+                        }()
                         if five != nil || week != nil {
                             AGYGroupRingCard(
                                 name: Self.shortAGYGroupName(group.name),
                                 badge: "单独计算 · 不计入状态栏",
                                 fiveHour: five,
                                 weekly: week,
+                                fiveNote: store.agyRoutedCycleNote(period: .fiveHours, bucket: five),
+                                weekNote: store.agyRoutedCycleNote(period: .weekly, bucket: week),
                                 now: now,
                                 accent: UsageProvider.claude.accent,
                                 accentSecondary: UsageProvider.claude.accentSecondary
@@ -1358,6 +1373,8 @@ private struct AGYGroupRingCard: View {
     var badge: String? = nil
     let fiveHour: AntigravityQuotaGroup.Bucket?
     let weekly: AntigravityQuotaGroup.Bucket?
+    var fiveNote: String? = nil
+    var weekNote: String? = nil
     let now: Date
     let accent: Color
     let accentSecondary: Color
@@ -1381,17 +1398,26 @@ private struct AGYGroupRingCard: View {
 
             HStack(spacing: 12) {
                 if let five = fiveHour, let pct = five.remainingPercent {
+                    let pausedByWeekly = !five.isActive || (five.resetsAt == nil && (weekly?.remainingPercent ?? 100) <= 0.0001)
                     miniRingBlock(
                         label: "5 小时",
                         percent: pct,
-                        countdown: five.resetsAt.map { QuotaFormatters.countdown(until: $0, now: now) + "后" }
+                        countdown: pausedByWeekly
+                            ? "周额耗尽"
+                            : five.resetsAt.map { QuotaFormatters.countdown(until: $0, now: now) + "后" },
+                        note: fiveNote,
+                        isDisabled: pausedByWeekly
                     )
                 }
                 if let week = weekly, let pct = week.remainingPercent {
                     miniRingBlock(
                         label: "每周",
                         percent: pct,
-                        countdown: week.resetsAt.map { QuotaFormatters.countdown(until: $0, now: now) + "后" }
+                        countdown: !week.isActive
+                            ? "已暂停"
+                            : week.resetsAt.map { QuotaFormatters.countdown(until: $0, now: now) + "后" },
+                        note: weekNote,
+                        isDisabled: !week.isActive
                     )
                 }
                 Spacer(minLength: 0)
@@ -1409,8 +1435,15 @@ private struct AGYGroupRingCard: View {
         )
     }
 
-    private func miniRingBlock(label: String, percent: Double, countdown: String?) -> some View {
-        let color = healthColor(remaining: percent, fallback: accent)
+    private func miniRingBlock(
+        label: String,
+        percent: Double,
+        countdown: String?,
+        note: String? = nil,
+        isDisabled: Bool = false
+    ) -> some View {
+        let color = isDisabled ? Color.primary.opacity(0.26) : healthColor(remaining: percent, fallback: accent)
+        let secondaryColor = isDisabled ? Color.primary.opacity(0.18) : accentSecondary
         return HStack(spacing: 8) {
             ZStack {
                 Circle()
@@ -1418,12 +1451,13 @@ private struct AGYGroupRingCard: View {
                 Circle()
                     .trim(from: 0, to: CGFloat(max(0, min(1, percent / 100))))
                     .stroke(
-                        LinearGradient(colors: [color, accentSecondary], startPoint: .topLeading, endPoint: .bottomTrailing),
+                        LinearGradient(colors: [color, secondaryColor], startPoint: .topLeading, endPoint: .bottomTrailing),
                         style: StrokeStyle(lineWidth: 4.5, lineCap: .round)
                     )
                     .rotationEffect(.degrees(-90))
                 Text(QuotaFormatters.compactPercentNumber(percent))
                     .font(.system(size: 10.5, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(isDisabled ? .secondary : .primary)
             }
             .frame(width: 38, height: 38)
 
@@ -1435,6 +1469,13 @@ private struct AGYGroupRingCard: View {
                     .font(.system(size: 10).monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
+                if let note {
+                    Text(note)
+                        .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1871,7 +1912,7 @@ private struct CycleBudgetEditorView: View {
         case .agy:
             let key = period == .fiveHours ? "5h" : "weekly"
             let buckets = (store.currentAGYReading?.groups ?? [])
-                .flatMap(\.buckets)
+                .flatMap(\.activeBuckets)
                 .filter { $0.window == key && store.currentAGYReading?.isValid($0, now: now) == true }
             let minRem = buckets.compactMap(\.remainingPercent).min()
             let reset = buckets.compactMap(\.resetsAt).filter { $0 > now }.min()

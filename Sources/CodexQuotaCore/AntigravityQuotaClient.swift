@@ -9,6 +9,25 @@ public struct AntigravityQuotaGroup: Codable, Equatable, Sendable {
         public let window: String
         public let remainingFraction: Double?
         public let resetTime: String?
+        public let isDisabled: Bool?
+
+        public init(
+            name: String,
+            window: String,
+            remainingFraction: Double?,
+            resetTime: String?,
+            isDisabled: Bool? = nil
+        ) {
+            self.name = name
+            self.window = window
+            self.remainingFraction = remainingFraction
+            self.resetTime = resetTime
+            self.isDisabled = isDisabled
+        }
+
+        public var isActive: Bool {
+            isDisabled != true
+        }
 
         public var remainingPercent: Double? {
             guard let remainingFraction, (0...1).contains(remainingFraction) else { return nil }
@@ -16,8 +35,14 @@ public struct AntigravityQuotaGroup: Codable, Equatable, Sendable {
         }
 
         public var resetsAt: Date? {
-            resetTime.flatMap(QuotaFormatters.parseISO8601)
+            guard let parsed = resetTime.flatMap(QuotaFormatters.parseISO8601),
+                  parsed.timeIntervalSince1970 > 86_400 else { return nil }
+            return parsed
         }
+    }
+
+    public var activeBuckets: [Bucket] {
+        buckets.filter(\.isActive)
     }
 
     /// True when this quota group belongs to AGY's own native models (e.g. "Gemini Models"),
@@ -148,15 +173,15 @@ public struct AntigravityQuotaClient: Sendable {
             let name = (group["displayName"] ?? group["name"]) as? String ?? ""
             guard !name.isEmpty, let records = group["buckets"] as? [[String: Any]] else { return nil }
             let buckets = records.compactMap { record -> AntigravityQuotaGroup.Bucket? in
-                guard record["disabled"] as? Bool != true,
-                      let window = record["window"] as? String, ["5h", "weekly"].contains(window)
+                guard let window = record["window"] as? String, ["5h", "weekly"].contains(window)
                 else { return nil }
                 let remaining = record["remaining"] as? [String: Any]
                 let value = remaining?["case"] as? String == "remainingFraction" ? remaining?["value"] : nil
                 guard let fraction = (record["remainingFraction"] ?? remaining?["remainingFraction"] ?? value) as? Double,
                       (0...1).contains(fraction) else { return nil }
+                let disabled = (record["disabled"] as? Bool) == true ? true : nil
                 return .init(name: (record["displayName"] ?? record["name"]) as? String ?? window, window: window,
-                             remainingFraction: fraction, resetTime: record["resetTime"] as? String)
+                             remainingFraction: fraction, resetTime: record["resetTime"] as? String, isDisabled: disabled)
             }
             return buckets.isEmpty ? nil : .init(name: name, buckets: buckets)
         }

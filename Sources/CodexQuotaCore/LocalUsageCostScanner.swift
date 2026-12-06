@@ -332,6 +332,7 @@ public actor LocalUsageCostScanner {
     private struct CycleCacheKey: Hashable {
         let provider: CostProvider
         let startBucketEpoch: Int64
+        let routedOnly: Bool
     }
 
     private let homeDirectory: URL
@@ -350,10 +351,15 @@ public actor LocalUsageCostScanner {
         start: Date,
         end: Date = Date(),
         ttl: TimeInterval = 60,
-        force: Bool = false
+        force: Bool = false,
+        routedOnly: Bool = false
     ) async throws -> CycleWindowUsage {
         let clampedStart = min(start, end)
-        let cacheKey = CycleCacheKey(provider: provider, startBucketEpoch: Int64(clampedStart.timeIntervalSince1970 / 60))
+        let cacheKey = CycleCacheKey(
+            provider: provider,
+            startBucketEpoch: Int64(clampedStart.timeIntervalSince1970 / 60),
+            routedOnly: routedOnly
+        )
         if !force, let cached = cycleCache[cacheKey], end.timeIntervalSince(cached.computedAt) < ttl {
             return cached
         }
@@ -363,7 +369,14 @@ public actor LocalUsageCostScanner {
         let existingCache = fileCache
 
         let result: (usage: CycleWindowUsage, updates: [String: CachedFile]) = try await Task.detached(priority: .utility) {
-            try Self.scanCustomWindow(provider: provider, home: home, start: cutoff, end: nowEpoch, cache: existingCache)
+            try Self.scanCustomWindow(
+                provider: provider,
+                home: home,
+                start: cutoff,
+                end: nowEpoch,
+                cache: existingCache,
+                routedOnly: routedOnly
+            )
         }.value
 
         try Task.checkCancellation()
@@ -451,7 +464,8 @@ public actor LocalUsageCostScanner {
         home: URL,
         start: TimeInterval,
         end: TimeInterval,
-        cache: [String: CachedFile]
+        cache: [String: CachedFile],
+        routedOnly: Bool = false
     ) throws -> (usage: CycleWindowUsage, updates: [String: CachedFile]) {
         var updates: [String: CachedFile] = [:]
         var usd: Double = 0
@@ -561,7 +575,8 @@ public actor LocalUsageCostScanner {
                     }
                 }
                 for event in parsed where event.timestamp >= start && event.timestamp <= end + 60 {
-                    if isThirdPartyModelInAGY(event.model) { continue }
+                    let isThirdParty = isThirdPartyModelInAGY(event.model)
+                    if routedOnly ? !isThirdParty : isThirdParty { continue }
                     let tokens = event.uncachedInput + event.cachedInput + event.output
                     requests += 1
                     totalTokens += tokens

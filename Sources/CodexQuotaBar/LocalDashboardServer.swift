@@ -362,6 +362,8 @@ final class LocalDashboardServer {
         let claudeWBounds = store.cycleWindowBounds(for: .claude, period: .weekly, now: now)
         let agy5Bounds = store.cycleWindowBounds(for: .agy, period: .fiveHours, now: now)
         let agyWBounds = store.cycleWindowBounds(for: .agy, period: .weekly, now: now)
+        let agyRouted5Bounds = store.agyRoutedCycleBounds(period: .fiveHours, now: now)
+        let agyRoutedWBounds = store.agyRoutedCycleBounds(period: .weekly, now: now)
 
         async let c5Cycle: CycleWindowUsage? = codex5Bounds.asyncMap {
             try? await costScanner.scanWindow(.codex, start: $0.start, end: now, ttl: ttl, force: force)
@@ -381,9 +383,16 @@ final class LocalDashboardServer {
         async let aWCycle: CycleWindowUsage? = agyWBounds.asyncMap {
             try? await costScanner.scanWindow(.antigravity, start: $0.start, end: now, ttl: ttl, force: force)
         }
+        async let ar5Cycle: CycleWindowUsage? = agyRouted5Bounds.asyncMap {
+            try? await costScanner.scanWindow(.antigravity, start: $0.start, end: now, ttl: ttl, force: force, routedOnly: true)
+        }
+        async let arWCycle: CycleWindowUsage? = agyRoutedWBounds.asyncMap {
+            try? await costScanner.scanWindow(.antigravity, start: $0.start, end: now, ttl: ttl, force: force, routedOnly: true)
+        }
 
         let (codexUsage, claudeUsage, agyUsage) = await (codexUsageTask, claudeUsageTask, agyUsageTask)
         let (c5U, cWU, cl5U, clWU, a5U, aWU) = await (c5Cycle, cWCycle, cl5Cycle, clWCycle, a5Cycle, aWCycle)
+        let (ar5U, arWU) = await (ar5Cycle, arWCycle)
 
         let harnesses = CustomHarnessLoader.loadAll()
         store.refreshCustomHarnesses()
@@ -398,7 +407,8 @@ final class LocalDashboardServer {
         )
         let agyCard = makeAGYPayload(
             store: store, now: now, usage: agyUsage, isCustomStart: agyCustomStart,
-            fiveUsage: a5U, weekUsage: aWU
+            fiveUsage: a5U, weekUsage: aWU,
+            routedFiveUsage: ar5U, routedWeekUsage: arWU
         )
 
         let alarmsPayload = store.reminderAlarms.map { alarm in
@@ -522,7 +532,9 @@ final class LocalDashboardServer {
         usage: ProviderCostSummary?,
         isCustomStart: Bool,
         fiveUsage: CycleWindowUsage?,
-        weekUsage: CycleWindowUsage?
+        weekUsage: CycleWindowUsage?,
+        routedFiveUsage: CycleWindowUsage?,
+        routedWeekUsage: CycleWindowUsage?
     ) -> ProviderPayload {
         let reading = store.currentAGYReading
         let routedReading = store.currentAGYRoutedReading
@@ -533,23 +545,54 @@ final class LocalDashboardServer {
                 name: group.name,
                 fiveHourRemaining: fiveB?.remainingPercent,
                 fiveHourResetsAt: fiveB?.resetsAt,
+                fiveHourDisabled: fiveB.map { !$0.isActive } ?? false,
+                fiveHourUsedUSD: fiveUsage?.usd,
+                fiveHourMaxUSD: nil,
                 weeklyRemaining: weekB?.remainingPercent,
-                weeklyResetsAt: weekB?.resetsAt
+                weeklyResetsAt: weekB?.resetsAt,
+                weeklyDisabled: weekB.map { !$0.isActive } ?? false,
+                weeklyUsedUSD: weekUsage?.usd,
+                weeklyMaxUSD: nil
             )
         }
         let routedGroups = (routedReading?.groups ?? []).map { group -> AGYGroupPayload in
-            let fiveB = group.buckets.first { $0.window == "5h" && routedReading?.isValid($0, now: now) == true }
             let weekB = group.buckets.first { $0.window == "weekly" && routedReading?.isValid($0, now: now) == true }
+            let fiveRaw = group.buckets.first { $0.window == "5h" && routedReading?.isValid($0, now: now) == true }
+            let fiveDisabled: Bool = {
+                if let fiveRaw {
+                    return !fiveRaw.isActive || (fiveRaw.resetsAt == nil && (weekB?.remainingPercent ?? 100) <= 0.0001)
+                }
+                return (weekB?.remainingPercent ?? 100) <= 0.0001
+            }()
+            let fiveRem = fiveRaw?.remainingPercent ?? (fiveDisabled ? 100.0 : nil)
+            let fiveUsed = routedFiveUsage?.usd
+            let weekUsed = routedWeekUsage?.usd
+            let fiveImplied: Double? = {
+                guard !fiveDisabled, let rem = fiveRem, let usd = fiveUsed, usd > 0.01 else { return nil }
+                let usedPct = max(0, min(100, 100 - rem))
+                return (usedPct >= 2.0 && usedPct < 99.5) ? (usd / (usedPct / 100.0)) : nil
+            }()
+            let weekImplied: Double? = {
+                guard weekB?.isActive == true, let rem = weekB?.remainingPercent, let usd = weekUsed, usd > 0.01 else { return nil }
+                let usedPct = max(0, min(100, 100 - rem))
+                return (usedPct >= 2.0 && usedPct < 99.5) ? (usd / (usedPct / 100.0)) : nil
+            }()
             return AGYGroupPayload(
                 name: group.name,
-                fiveHourRemaining: fiveB?.remainingPercent,
-                fiveHourResetsAt: fiveB?.resetsAt,
+                fiveHourRemaining: fiveRem,
+                fiveHourResetsAt: fiveRaw?.resetsAt,
+                fiveHourDisabled: fiveDisabled,
+                fiveHourUsedUSD: fiveUsed,
+                fiveHourMaxUSD: fiveImplied,
                 weeklyRemaining: weekB?.remainingPercent,
-                weeklyResetsAt: weekB?.resetsAt
+                weeklyResetsAt: weekB?.resetsAt,
+                weeklyDisabled: weekB.map { !$0.isActive } ?? false,
+                weeklyUsedUSD: weekUsed,
+                weeklyMaxUSD: weekImplied
             )
         }
 
-        let allBuckets = (reading?.groups ?? []).flatMap(\.buckets)
+        let allBuckets = (reading?.groups ?? []).flatMap(\.activeBuckets)
         let fiveBuckets = allBuckets.filter { $0.window == "5h" && reading?.isValid($0, now: now) == true }
         let weekBuckets = allBuckets.filter { $0.window == "weekly" && reading?.isValid($0, now: now) == true }
         let fiveRem = fiveBuckets.compactMap(\.remainingPercent).min()
@@ -795,8 +838,14 @@ final class LocalDashboardServer {
         let name: String
         let fiveHourRemaining: Double?
         let fiveHourResetsAt: Date?
+        let fiveHourDisabled: Bool
+        let fiveHourUsedUSD: Double?
+        let fiveHourMaxUSD: Double?
         let weeklyRemaining: Double?
         let weeklyResetsAt: Date?
+        let weeklyDisabled: Bool
+        let weeklyUsedUSD: Double?
+        let weeklyMaxUSD: Double?
     }
 
     private struct UsagePayload: Encodable {

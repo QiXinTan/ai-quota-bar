@@ -1488,6 +1488,12 @@ enum LocalDashboardHTML {
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;margin-top:8px;">
         ${routedGroups.map(g => {
           const shortName = g.name === 'Claude and GPT models' ? 'Claude / GPT' : g.name;
+          const fiveSpend = g.fiveHourUsedUSD != null
+            ? (g.fiveHourMaxUSD != null ? `${fmtUSD(g.fiveHourUsedUSD)} / ~${fmtUSD(g.fiveHourMaxUSD)}` : `已用 ${fmtUSD(g.fiveHourUsedUSD)}`)
+            : '';
+          const weekSpend = g.weeklyUsedUSD != null
+            ? (g.weeklyMaxUSD != null ? `${fmtUSD(g.weeklyUsedUSD)} / ~${fmtUSD(g.weeklyMaxUSD)}` : `已用 ${fmtUSD(g.weeklyUsedUSD)}`)
+            : '';
           return `
             <div style="padding:12px 14px;border-radius:14px;background:rgba(255,255,255,0.025);border:1px solid var(--border);">
               <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
@@ -1496,17 +1502,19 @@ enum LocalDashboardHTML {
               </div>
               <div class="rings-row">
                 <div class="ring-box">
-                  ${renderRingSVG(g.fiveHourRemaining, rAccent, rAccent2, 62, 6)}
+                  ${renderRingSVG(g.fiveHourRemaining, g.fiveHourDisabled ? '#64748b' : rAccent, g.fiveHourDisabled ? '#94a3b8' : rAccent2, 62, 6)}
                   <div class="ring-info">
                     <div class="ring-title">5 小时窗口</div>
-                    <div class="ring-reset mono">${fmtCountdown(g.fiveHourResetsAt)}</div>
+                    <div class="ring-reset mono">${g.fiveHourDisabled ? '周额耗尽' : fmtCountdown(g.fiveHourResetsAt)}</div>
+                    ${fiveSpend ? `<div class="ring-budget mono">${esc(fiveSpend)}</div>` : ''}
                   </div>
                 </div>
                 <div class="ring-box">
-                  ${renderRingSVG(g.weeklyRemaining, rAccent, rAccent2, 62, 6)}
+                  ${renderRingSVG(g.weeklyRemaining, g.weeklyDisabled ? '#64748b' : rAccent, g.weeklyDisabled ? '#94a3b8' : rAccent2, 62, 6)}
                   <div class="ring-info">
                     <div class="ring-title">每周周期</div>
-                    <div class="ring-reset mono">${fmtCountdown(g.weeklyResetsAt)}</div>
+                    <div class="ring-reset mono">${g.weeklyDisabled ? '已暂停' : fmtCountdown(g.weeklyResetsAt)}</div>
+                    ${weekSpend ? `<div class="ring-budget mono">${esc(weekSpend)}</div>` : ''}
                   </div>
                 </div>
               </div>
