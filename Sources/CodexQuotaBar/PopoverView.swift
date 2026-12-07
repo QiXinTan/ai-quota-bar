@@ -1170,28 +1170,23 @@ struct PopoverRootView: View {
                     title: "小窗",
                     systemName: store.showDesktopWidget ? "macwindow.on.rectangle" : "macwindow"
                 ) {
-                    store.showDesktopWidget.toggle()
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showingSettings = false
+                        showingCycleBudgetEditor = false
+                        showingAlarmEditor = false
+                        showingWidgetConfig.toggle()
+                    }
                 }
-                .help(store.showDesktopWidget ? "点击从桌面移除 2×2 环形小窗" : "点击添加桌面 2×2 环形小窗")
+                .help(store.showDesktopWidget ? "桌面小窗设置与自定义内容" : "在桌面添加 2×2 环形小窗并自定义内容")
 
-                if store.hasLocalUsageDashboard {
-                    FooterPillButton(
-                        title: store.openingDashboard ? "打开中…" : "详细用量",
-                        systemName: "arrow.up.right.square",
-                        disabled: store.openingDashboard
-                    ) {
-                        store.openDetailedUsageInBrowser()
-                    }
-                    .help("在默认浏览器打开本机完整用量看板")
-                } else {
-                    FooterPillButton(
-                        title: "刷新",
-                        systemName: "arrow.clockwise"
-                    ) {
-                        store.refreshAllManual()
-                    }
-                    .help("立即刷新全部支持模型的额度与消费")
+                FooterPillButton(
+                    title: store.openingDashboard ? "打开中…" : "详细用量",
+                    systemName: "arrow.up.right.square",
+                    disabled: store.openingDashboard
+                ) {
+                    store.openDetailedUsageInBrowser()
                 }
+                .help("在默认浏览器打开多平台 AI 详细用量看板（Codex / Claude / AGY / 其他 AI）")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 9)

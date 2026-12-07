@@ -17,7 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logger.info("applicationDidFinishLaunching (ai-quota-bar v2.4)")
+        logger.info("applicationDidFinishLaunching (ai-quota-bar v2.5)")
         NSApp.setActivationPolicy(.accessory)
         AlarmNotifier.shared.configure(delegate: self)
 
@@ -25,14 +25,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         let widget = DesktopWidgetController(
             store: store,
             onOpenPopover: { [weak self] tappedProvider in
-                guard let self else { return }
-                if let tappedProvider {
-                    self.store.selectTab(tappedProvider)
-                }
-                self.openPopoverFromExternalTrigger(initialPage: .main)
+                guard let self, let button = self.statusItem?.button else { return }
+                self.openPopover(relativeTo: button, initialPage: .main, provider: tappedProvider)
             },
             onCustomizeWidget: { [weak self] in
-                self?.openPopoverFromExternalTrigger(initialPage: .widgetConfig)
+                guard let self, let button = self.statusItem?.button else { return }
+                self.openPopover(relativeTo: button, initialPage: .widgetConfig)
             }
         )
         desktopWidgetController = widget
@@ -63,8 +61,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         ensureStatusItem()
-        if !flag {
-            openPopoverFromExternalTrigger()
+        if !flag, let button = statusItem?.button {
+            openPopover(relativeTo: button)
         }
         return false
     }
@@ -129,8 +127,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     // MARK: - Native Frosted-Glass Popover (Deallocates SwiftUI View Tree on Close)
 
-    private func openPopoverFromExternalTrigger(initialPage: PopoverInitialPage = .main) {
-        guard let button = statusItem?.button else { return }
+    private func togglePopover(relativeTo button: NSStatusBarButton, initialPage: PopoverInitialPage = .main) {
+        if let popover, popover.isShown {
+            closePopover()
+            return
+        }
+        openPopover(relativeTo: button, initialPage: initialPage)
+    }
+
+    private func openPopover(
+        relativeTo button: NSStatusBarButton,
+        initialPage: PopoverInitialPage = .main,
+        provider: UsageProvider? = nil
+    ) {
+        if let provider {
+            store.selectTab(provider)
+        }
         let popover = self.popover ?? makePopover()
         self.popover = popover
 
@@ -150,32 +162,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
         NSApp.activate(ignoringOtherApps: true)
-        popover.contentViewController?.view.window?.makeKey()
-        installOutsideClickMonitor()
-    }
-
-    private func togglePopover(relativeTo button: NSStatusBarButton, initialPage: PopoverInitialPage = .main) {
-        if let popover, popover.isShown {
-            closePopover()
-            return
-        }
-        let popover = self.popover ?? makePopover()
-        self.popover = popover
-
-        let rootView = PopoverRootView(
-            store: store,
-            initialPage: initialPage,
-            onQuit: { [weak self] in
-                self?.quit()
-            }
-        )
-        let hosting = NSHostingController(rootView: rootView)
-        hosting.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = hosting
-
-        store.popoverDidOpen()
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
         installOutsideClickMonitor()
     }
@@ -225,11 +211,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         refreshItem.target = self
         menu.addItem(refreshItem)
 
-        if store.hasLocalUsageDashboard {
-            let detailsItem = NSMenuItem(title: "在浏览器中打开详细用量…", action: #selector(openDetailsInBrowser), keyEquivalent: "d")
-            detailsItem.target = self
-            menu.addItem(detailsItem)
-        }
+        let detailsItem = NSMenuItem(title: "在浏览器中打开详细用量…", action: #selector(openDetailsInBrowser), keyEquivalent: "d")
+        detailsItem.target = self
+        menu.addItem(detailsItem)
 
         let widgetItem = NSMenuItem(title: "显示桌面环形小窗", action: #selector(toggleDesktopWidget), keyEquivalent: "w")
         widgetItem.target = self
@@ -265,7 +249,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     }
 
     @objc private func customizeDesktopWidget() {
-        openPopoverFromExternalTrigger(initialPage: .widgetConfig)
+        guard let button = statusItem?.button else { return }
+        openPopover(relativeTo: button, initialPage: .widgetConfig)
     }
 
     @objc private func quit() {
@@ -288,7 +273,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         Task { @MainActor [weak self] in
-            self?.openPopoverFromExternalTrigger()
+            guard let self, let button = self.statusItem?.button else { return }
+            self.openPopover(relativeTo: button)
         }
         completionHandler()
     }

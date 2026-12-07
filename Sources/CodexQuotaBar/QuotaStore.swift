@@ -547,10 +547,6 @@ final class QuotaStore: ObservableObject {
         agyClient.isAvailable || agyClient.isDesktopAvailable
     }
 
-    var hasLocalUsageDashboard: Bool {
-        true
-    }
-
     private var rawAGYReading: AntigravityCache.Reading? {
         switch agyMethod {
         case .desktop:

@@ -4,14 +4,16 @@
 
 ## Summary
 - **Category**: macOS Developer Utility / AI Coding Usage & Cost Monitor
-- **Version**: 2.4.0 (Frontend-redesigned & performance-optimized SwiftUI/AppKit edition)
-- **Supported Providers**: Codex, Claude, Antigravity (Gemini CLI & Desktop)
+- **Version**: 2.5.0 (Frontend-redesigned & performance-optimized SwiftUI/AppKit edition)
+- **Supported Providers**: Codex, Claude, Antigravity (Gemini CLI & Desktop), plus extensible custom AI harnesses
 - **Key Features**:
   - 5-hour & weekly remaining quota tracking with reset countdowns
-  - 2x2 macOS Batteries-style frosted-glass Desktop Ring Widget with customizable 4-slot layout (any built-in quota/spend metric or external custom harness)
+  - Native Gemini vs routed Claude/GPT (Opus) separation inside Antigravity: menu bar, widget, and headline totals stay strictly native Gemini while Claude/GPT dual rings (with paused 5h state & inline cycle USD) and Opus usage are tracked and displayed separately
+  - Built-in local frosted-glass multi-AI web dashboard (`127.0.0.1` on-demand, zero background daemon) with Overview, Codex, Claude, AGY, and visual External AI / Harness hub
+  - 2x2 macOS Batteries-style frosted-glass Desktop Ring Widget (opt-in) with customizable 4-slot layout
   - Extensible Model / Harness Entry Points: drop-in JSON feeds under ~/.config/ai-quota-bar/harnesses/*.json plus Swift QuotaHarnessProvider protocol (see docs/ADDING_PROVIDERS.md)
-  - On-demand local cost & token analytics (`Current Cycle`, `Today`, `7 Days`, `30 Days`, `All Time`) with interactive hover chart scrubbing
-  - Editable per-cycle USD budget tracking
+  - On-demand local cost & token analytics (`Current Cycle`, `Today`, `7 Days`, `30 Days`, `All Time`) with interactive hover chart scrubbing and AGY IDE/subagent model attribution
+  - Editable per-cycle USD budget tracking & custom cycle start time calibration
   - Customizable Reminder Alarm Clock (free-form topic & exact date/time, once / daily / 3-day-pre-expiry repeat modes)
   - Ultra-low footprint: ~20 MB idle RAM, 0.0% idle CPU, zero Electron/WebView bloat, 100% local privacy
 - **Build & Package**:
