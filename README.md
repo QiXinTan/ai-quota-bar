@@ -38,7 +38,7 @@
   - **Antigravity (AGY)**：自动优先复用本地运行中桌面端 / CLI 的 RPC 接口，未运行时保留上次有效读数；**严格区分 AGY 自有 Gemini 模型与第三方路由模型（Claude / GPT / Opus）**——菜单栏图标、桌面小组件、总览汇总与周期上限只计入自有 Gemini 模型（绝不因第三方池耗尽误标红），同时在 AGY 面板与网页详情页中保留独立的 `Claude / GPT` 5h/周双环（含周额耗尽暂停态提示与旁侧小字周期消费）和可折叠的 Opus 独立成本明细。
 - **桌面 2×2 环形小窗（按需开启、可自由拖拽与定制内容，macOS 原生质感）**：
   - 默认不在桌面添加，需要时可在主面板底栏「小窗」进入小窗配置页，或在偏好设置 / 菜单栏右键中单独启用；
-  - 一眼总览 4 个自定义圆环（预设展示 **Codex / Claude / AGY / 当前 5h 快速窗口**，支持 **仅图标+数值 / 图标+名称 / 名称+数值** 与 **剩余%/已用%** 口径，且任意位置均可鼠标流畅拖拽）；
+  - 一眼总览 4 个自定义圆环（预设展示 **Codex / Claude / AGY / 当前 5h 快速窗口**，内置 **OpenAI / Claude / Antigravity 官方矢量品牌 Logo** 并自动匹配 Gemini、Cursor、DeepSeek、Qwen、Grok、Kimi、Copilot 等外部模型官方图标；支持 **图标+数值 / 图标+名称 / 名称+数值** 与 **剩余%/已用%** 口径，且任意位置均可鼠标流畅拖拽）；
   - 鼠标悬停小窗点击「自定义」或右键任意圆环，可单独定制 **左上 / 右上 / 左下 / 右下** 每个圆环展示内容（可选 Codex/Claude/AGY 的每周或 5h 余量、Fable/Sonnet 余量、本周期/5h花费、提醒闹钟倒计时、留空，以及任意外部接入模型）；
   - 支持切换 **「嵌入桌面层（系统小组件样式）」** 或 **「悬浮置顶」**，单击圆环直接呼出对应模型详单。
 - **内置多平台详细用量网页看板（按需启动，零外部依赖）**：
@@ -68,8 +68,8 @@
 ### 方式一：直接下载安装包（推荐）
 
 前往 [Releases](https://github.com/QiXinTan/ai-quota-bar/releases) 下载最新版安装包（无需 Xcode，**Apple Silicon `arm64` + Intel `x86_64` Universal Binary**，兼容 **macOS 13 Ventura / 14 Sonoma / 15 Sequoia 及以上系统**）：
-- **DMG 安装包**：`ai-quota-bar-v2.6.0-macOS.dmg` —— 双击打开，将 **ai额度计.app** 拖入 `Applications` 即可。
-- **ZIP 压缩包**：`ai-quota-bar-v2.6.0-macOS.zip` —— 解压后拖入 `/Applications` 或 `~/Applications`。
+- **DMG 安装包**：`ai-quota-bar-v2.6.1-macOS.dmg` —— 双击打开，将 **ai额度计.app** 拖入 `Applications` 即可。
+- **ZIP 压缩包**：`ai-quota-bar-v2.6.1-macOS.zip` —— 解压后拖入 `/Applications` 或 `~/Applications`。
 
 > **首次打开提示**：由于开源个人分发包未购买 Apple Developer 签名，若 macOS 提示“无法验证开发者”，请在 **系统设置 → 隐私与安全性** 中点击 **仍要打开**，或执行：
 > ```zsh

@@ -495,13 +495,15 @@ struct CodexQuotaProbe {
         var db: OpaquePointer?
         precondition(sqlite3_open(path, &db) == SQLITE_OK && db != nil)
         defer { sqlite3_close(db) }
-        precondition(sqlite3_exec(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);", nil, nil, nil) == SQLITE_OK)
+        // Exercise real WAL-mode closed DB behavior (after sqlite3_close removes -wal/-shm, macOS libsqlite3
+        // requires `mode=ro&immutable=1` to avoid SQLITE_CANTOPEN).
+        precondition(sqlite3_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);", nil, nil, nil) == SQLITE_OK)
 
         var stmt1: OpaquePointer?
         precondition(sqlite3_prepare_v2(db, "INSERT INTO steps (idx, step_type, metadata) VALUES (?, 15, ?)", -1, &stmt1, nil) == SQLITE_OK)
         defer { sqlite3_finalize(stmt1) }
         sqlite3_bind_int64(stmt1, 1, stepIndex)
-        stepMeta.withUnsafeBytes { ptr in
+        _ = stepMeta.withUnsafeBytes { ptr in
             sqlite3_bind_blob(stmt1, 2, ptr.baseAddress, Int32(ptr.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
         }
         precondition(sqlite3_step(stmt1) == SQLITE_DONE)
@@ -510,7 +512,7 @@ struct CodexQuotaProbe {
         precondition(sqlite3_prepare_v2(db, "INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", -1, &stmt2, nil) == SQLITE_OK)
         defer { sqlite3_finalize(stmt2) }
         sqlite3_bind_int64(stmt2, 1, genIndex)
-        genMeta.withUnsafeBytes { ptr in
+        _ = genMeta.withUnsafeBytes { ptr in
             sqlite3_bind_blob(stmt2, 2, ptr.baseAddress, Int32(ptr.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
         }
         precondition(sqlite3_step(stmt2) == SQLITE_DONE)

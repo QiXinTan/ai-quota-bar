@@ -489,6 +489,7 @@ private struct DesktopWidgetView: View {
     fileprivate struct RingSlot {
         let title: String
         let symbolName: String
+        let brandIcon: BrandIcon?
         let centerValueText: String?
         let fillFraction: Double?
         let healthPercent: Double?
@@ -603,6 +604,7 @@ private struct DesktopWidgetView: View {
             return RingSlot(
                 title: "添加内容",
                 symbolName: "plus",
+                brandIcon: nil,
                 centerValueText: nil,
                 fillFraction: nil,
                 healthPercent: nil,
@@ -615,7 +617,7 @@ private struct DesktopWidgetView: View {
         case .builtin(.codexWeekly):
             let pct = store.codexSnapshot.flatMap { $0.isWeeklyActive(at: now) ? $0.weeklyRemainingPercent : nil }
             return makeQuotaSlot(
-                title: "Codex", symbol: "terminal", remainingPercent: pct, showUsed: showUsed,
+                title: "Codex", symbol: "terminal", brandIcon: .openai, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.72, green: 0.80, blue: 1.0), badge: nil,
                 detailPrefix: "Codex 每周"
             )
@@ -623,7 +625,7 @@ private struct DesktopWidgetView: View {
         case .builtin(.codex5h):
             let pct = store.codexSnapshot.flatMap { $0.isFiveHourActive(at: now) ? $0.fiveHourRemainingPercent : nil }
             return makeQuotaSlot(
-                title: "CX·5h", symbol: "terminal", remainingPercent: pct, showUsed: showUsed,
+                title: "CX·5h", symbol: "terminal", brandIcon: .openai, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.65, green: 0.86, blue: 1.0), badge: "bolt.fill",
                 detailPrefix: "Codex 5 小时"
             )
@@ -631,7 +633,7 @@ private struct DesktopWidgetView: View {
         case .builtin(.claudeWeekly):
             let pct = store.claudeSnapshot?.allModels(.weekly, at: now)?.remainingPercent
             return makeQuotaSlot(
-                title: "Claude", symbol: "sparkles", remainingPercent: pct, showUsed: showUsed,
+                title: "Claude", symbol: "sparkles", brandIcon: .claude, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.96, green: 0.78, blue: 0.68), badge: nil,
                 detailPrefix: "Claude 每周"
             )
@@ -639,7 +641,7 @@ private struct DesktopWidgetView: View {
         case .builtin(.claude5h):
             let pct = store.claudeSnapshot?.allModels(.fiveHours, at: now)?.remainingPercent
             return makeQuotaSlot(
-                title: "CL·5h", symbol: "sparkles", remainingPercent: pct, showUsed: showUsed,
+                title: "CL·5h", symbol: "sparkles", brandIcon: .claude, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.98, green: 0.76, blue: 0.56), badge: "bolt.fill",
                 detailPrefix: "Claude 5 小时"
             )
@@ -649,7 +651,7 @@ private struct DesktopWidgetView: View {
                 .first { $0.period == .weekly && $0.scope != nil && $0.isCurrent(at: now) }?
                 .remainingPercent
             return makeQuotaSlot(
-                title: "Fable", symbol: "wand.and.stars", remainingPercent: pct, showUsed: showUsed,
+                title: "Fable", symbol: "wand.and.stars", brandIcon: .claude, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.96, green: 0.74, blue: 0.84), badge: nil,
                 detailPrefix: "Claude Fable"
             )
@@ -657,7 +659,7 @@ private struct DesktopWidgetView: View {
         case .builtin(.agyWeekly):
             guard store.showsAntigravity else {
                 return RingSlot(
-                    title: "AGY", symbolName: "atom", centerValueText: nil,
+                    title: "AGY", symbolName: "atom", brandIcon: .antigravity, centerValueText: nil,
                     fillFraction: nil, healthPercent: nil, accent: .white.opacity(0.25),
                     badgeSymbol: nil, tooltip: "未检测到 Antigravity（右键或点击“自定义”可替换）", isEmptySlot: true
                 )
@@ -668,7 +670,7 @@ private struct DesktopWidgetView: View {
                     .compactMap(\.remainingPercent).min()
             }
             return makeQuotaSlot(
-                title: "AGY", symbol: "atom", remainingPercent: pct, showUsed: showUsed,
+                title: "AGY", symbol: "atom", brandIcon: .antigravity, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.82, green: 0.76, blue: 1.0), badge: nil,
                 detailPrefix: "AGY 每周最低"
             )
@@ -676,7 +678,7 @@ private struct DesktopWidgetView: View {
         case .builtin(.agy5h):
             guard store.showsAntigravity else {
                 return RingSlot(
-                    title: "AGY·5h", symbolName: "atom", centerValueText: nil,
+                    title: "AGY·5h", symbolName: "atom", brandIcon: .antigravity, centerValueText: nil,
                     fillFraction: nil, healthPercent: nil, accent: .white.opacity(0.25),
                     badgeSymbol: nil, tooltip: "未检测到 Antigravity（右键或点击“自定义”可替换）", isEmptySlot: true
                 )
@@ -687,7 +689,7 @@ private struct DesktopWidgetView: View {
                     .compactMap(\.remainingPercent).min()
             }
             return makeQuotaSlot(
-                title: "AGY·5h", symbol: "atom", remainingPercent: pct, showUsed: showUsed,
+                title: "AGY·5h", symbol: "atom", brandIcon: .antigravity, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.75, green: 0.82, blue: 1.0), badge: "bolt.fill",
                 detailPrefix: "AGY 5 小时"
             )
@@ -708,7 +710,8 @@ private struct DesktopWidgetView: View {
                 }
             }()
             return makeQuotaSlot(
-                title: "\(target.shortTitle) 5h", symbol: "bolt.fill", remainingPercent: pct, showUsed: showUsed,
+                title: "\(target.shortTitle) 5h", symbol: "bolt.fill", brandIcon: BrandIcon.forProvider(target),
+                remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.74, green: 0.93, blue: 0.86), badge: "bolt.fill",
                 detailPrefix: "\(target.shortTitle) 5 小时窗口"
             )
@@ -716,29 +719,30 @@ private struct DesktopWidgetView: View {
         case .builtin(.codexCycleSpend):
             let snap = store.codexSnapshot
             let pres = store.cyclePresentation(for: .codex, period: .weekly, usedPercent: snap?.weeklyUsedPercent, resetsAt: snap?.weeklyResetsAt, now: now)
-            return makeSpendSlot(provider: .codex, periodLabel: "本周", title: "CX·$", pres: pres, remainingPct: snap?.weeklyRemainingPercent)
+            return makeSpendSlot(provider: .codex, periodLabel: "本周", title: "CX·$", pres: pres, remainingPct: snap?.weeklyRemainingPercent, badge: nil)
 
         case .builtin(.claudeCycleSpend):
             let win = store.claudeSnapshot?.allModels(.weekly, at: now)
             let pres = store.cyclePresentation(for: .claude, period: .weekly, usedPercent: win?.usedPercent, resetsAt: win?.resetsAt, now: now)
-            return makeSpendSlot(provider: .claude, periodLabel: "本周", title: "CL·$", pres: pres, remainingPct: win?.remainingPercent)
+            return makeSpendSlot(provider: .claude, periodLabel: "本周", title: "CL·$", pres: pres, remainingPct: win?.remainingPercent, badge: nil)
 
         case .builtin(.codex5hSpend):
             let snap = store.codexSnapshot
             let used = snap?.fiveHourRemainingPercent.map { max(0, 100 - $0) }
             let pres = store.cyclePresentation(for: .codex, period: .fiveHours, usedPercent: used, resetsAt: snap?.fiveHourResetsAt, now: now)
-            return makeSpendSlot(provider: .codex, periodLabel: "5h", title: "CX5h$", pres: pres, remainingPct: snap?.fiveHourRemainingPercent)
+            return makeSpendSlot(provider: .codex, periodLabel: "5h", title: "CX5h$", pres: pres, remainingPct: snap?.fiveHourRemainingPercent, badge: "bolt.fill")
 
         case .builtin(.claude5hSpend):
             let win = store.claudeSnapshot?.allModels(.fiveHours, at: now)
             let pres = store.cyclePresentation(for: .claude, period: .fiveHours, usedPercent: win?.usedPercent, resetsAt: win?.resetsAt, now: now)
-            return makeSpendSlot(provider: .claude, periodLabel: "5h", title: "CL5h$", pres: pres, remainingPct: win?.remainingPercent)
+            return makeSpendSlot(provider: .claude, periodLabel: "5h", title: "CL5h$", pres: pres, remainingPct: win?.remainingPercent, badge: "bolt.fill")
 
         case .builtin(.nextAlarm):
             guard let next = store.nearestUpcomingAlarm else {
                 return RingSlot(
                     title: "无闹钟",
                     symbolName: "alarm",
+                    brandIcon: nil,
                     centerValueText: "—",
                     fillFraction: nil,
                     healthPercent: nil,
@@ -760,6 +764,7 @@ private struct DesktopWidgetView: View {
             return RingSlot(
                 title: next.alarm.title,
                 symbolName: "alarm",
+                brandIcon: nil,
                 centerValueText: valueText,
                 fillFraction: fill,
                 healthPercent: health,
@@ -772,7 +777,7 @@ private struct DesktopWidgetView: View {
         case let .customHarness(id):
             guard let harness = store.customHarnesses.first(where: { $0.id == id }) else {
                 return RingSlot(
-                    title: id, symbolName: "cpu", centerValueText: "—",
+                    title: id, symbolName: "cpu", brandIcon: BrandIcon.match(id: id, name: id), centerValueText: "—",
                     fillFraction: nil, healthPercent: nil, accent: Color(red: 0.68, green: 0.84, blue: 0.96),
                     badgeSymbol: nil, tooltip: "未检测到外部接入模型 \(id)（点击可调整）", isEmptySlot: true
                 )
@@ -796,6 +801,7 @@ private struct DesktopWidgetView: View {
             return RingSlot(
                 title: harness.displayShortName,
                 symbolName: harness.effectiveSymbol,
+                brandIcon: BrandIcon.match(id: harness.id, name: harness.name),
                 centerValueText: text,
                 fillFraction: fill,
                 healthPercent: remPct,
@@ -810,6 +816,7 @@ private struct DesktopWidgetView: View {
     private func makeQuotaSlot(
         title: String,
         symbol: String,
+        brandIcon: BrandIcon?,
         remainingPercent: Double?,
         showUsed: Bool,
         accent: Color,
@@ -822,6 +829,7 @@ private struct DesktopWidgetView: View {
         return RingSlot(
             title: title,
             symbolName: symbol,
+            brandIcon: brandIcon,
             centerValueText: shownPercent.map { QuotaFormatters.compactPercentNumber($0) } ?? "—",
             fillFraction: shownPercent.map { max(0, min(1, $0 / 100.0)) },
             healthPercent: remainingPercent,
@@ -837,7 +845,8 @@ private struct DesktopWidgetView: View {
         periodLabel: String,
         title: String,
         pres: QuotaStore.CycleUsagePresentation,
-        remainingPct: Double?
+        remainingPct: Double?,
+        badge: String?
     ) -> RingSlot {
         let fraction: Double? = {
             if let cap = pres.effectiveMaxUSD, cap > 0 {
@@ -854,11 +863,12 @@ private struct DesktopWidgetView: View {
         return RingSlot(
             title: title,
             symbolName: "dollarsign.circle",
+            brandIcon: BrandIcon.forProvider(provider),
             centerValueText: compactWidgetUSD(pres.totalUsedUSD),
             fillFraction: fraction,
             healthPercent: remainingPct,
             accent: Color(red: 0.56, green: 0.90, blue: 0.80),
-            badgeSymbol: nil,
+            badgeSymbol: badge,
             tooltip: tip,
             isEmptySlot: false
         )
@@ -930,25 +940,37 @@ private struct WidgetRingCell: View {
     }
 
     @ViewBuilder
+    private func slotIconView(size: CGFloat) -> some View {
+        if let brand = slot.brandIcon {
+            BrandIconView(
+                icon: brand,
+                size: size,
+                onDarkSurface: true,
+                opacity: hovered ? 1.0 : 0.94
+            )
+        } else {
+            Image(systemName: slot.symbolName)
+                .font(.system(size: size - 1, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(hovered ? 1.0 : 0.88))
+        }
+    }
+
+    @ViewBuilder
     private var ringCenterContent: some View {
         switch labelMode {
         case .iconAndValue:
             VStack(spacing: 1.5) {
-                Image(systemName: slot.symbolName)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(hovered ? 1.0 : 0.88))
+                slotIconView(size: 15)
 
                 Text(hovered ? slot.title : (slot.centerValueText ?? "—"))
                     .font(.system(size: hovered ? 8.8 : 10.5, weight: .bold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(Color.white.opacity(hovered ? 0.95 : 0.84))
+                    .foregroundStyle(Color.white.opacity(hovered ? 0.95 : 0.86))
                     .lineLimit(1)
                     .minimumScaleFactor(0.70)
             }
         case .iconAndTitle:
             VStack(spacing: 1.5) {
-                Image(systemName: slot.symbolName)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(hovered ? 1.0 : 0.88))
+                slotIconView(size: 14.5)
 
                 Text(hovered ? (slot.centerValueText ?? "—") : slot.title)
                     .font(.system(size: hovered ? 10.5 : 8.5, weight: .bold, design: .rounded).monospacedDigit())

@@ -4,7 +4,7 @@
 
 ## Summary
 - **Category**: macOS Developer Utility / AI Coding Usage & Cost Monitor
-- **Version**: 2.6.0 (Frontend-redesigned & performance-optimized SwiftUI/AppKit edition)
+- **Version**: 2.6.1 (Frontend-redesigned & performance-optimized SwiftUI/AppKit edition)
 - **Supported Providers**: Codex, Claude, Antigravity (Gemini CLI & Desktop), plus extensible custom AI harnesses
 - **Key Features**:
   - 5-hour & weekly remaining quota tracking with reset countdowns

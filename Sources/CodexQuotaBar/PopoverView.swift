@@ -173,9 +173,12 @@ struct PopoverRootView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 5) {
-                            Circle()
-                                .fill(provider.accent)
-                                .frame(width: 6.5, height: 6.5)
+                            BrandIconView(
+                                icon: BrandIcon.forProvider(provider),
+                                size: 11.5,
+                                onDarkSurface: false,
+                                opacity: isSelected ? 1.0 : 0.78
+                            )
                             Text(provider.shortTitle)
                                 .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
                                 .foregroundStyle(isSelected ? .primary : .secondary)
@@ -2569,11 +2572,32 @@ private struct DesktopWidgetConfigView: View {
         }
     }
 
+    private func previewBrandIcon(for selection: DesktopWidgetSlotSelection) -> BrandIcon? {
+        switch selection {
+        case .builtin(.codexWeekly), .builtin(.codex5h), .builtin(.codexCycleSpend), .builtin(.codex5hSpend):
+            return .openai
+        case .builtin(.claudeWeekly), .builtin(.claude5h), .builtin(.claudeSonnet), .builtin(.claudeCycleSpend), .builtin(.claude5hSpend):
+            return .claude
+        case .builtin(.agyWeekly), .builtin(.agy5h):
+            return .antigravity
+        case .builtin(.active5h):
+            return BrandIcon.forProvider(store.selectedTabProvider)
+        case .builtin(.nextAlarm), .builtin(.empty):
+            return nil
+        case let .customHarness(id):
+            if let harness = store.customHarnesses.first(where: { $0.id == id }) {
+                return BrandIcon.match(id: harness.id, name: harness.name)
+            }
+            return BrandIcon.match(id: id, name: id)
+        }
+    }
+
     private func previewCell(index: Int, label: String) -> some View {
         let selection = index < store.desktopWidgetSlots.count
             ? store.desktopWidgetSlots[index]
             : DesktopWidgetSlotSelection.defaultSlots[index]
         let isSelected = selectedSlotIndex == index
+        let brand = previewBrandIcon(for: selection)
         return Button {
             selectedSlotIndex = index
         } label: {
@@ -2581,6 +2605,9 @@ private struct DesktopWidgetConfigView: View {
                 Text(label)
                     .font(.system(size: 9.5))
                     .foregroundStyle(Color.white.opacity(0.55))
+                if let brand {
+                    BrandIconView(icon: brand, size: 11.5, onDarkSurface: true, opacity: 0.95)
+                }
                 Text(store.slotShortTag(selection))
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Color.white.opacity(0.92))

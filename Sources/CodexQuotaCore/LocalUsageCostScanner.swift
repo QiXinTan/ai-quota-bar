@@ -841,6 +841,58 @@ public actor LocalUsageCostScanner {
         var effectiveCutoff: TimeInterval = 0
     }
 
+    private static let sqliteURIPathAllowed: CharacterSet =
+        CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "?#%"))
+
+    /// Opens a SQLite database strictly read-only without creating `-shm` or mutating files.
+    /// On macOS `libsqlite3`, opening a cleanly checkpointed WAL-mode DB (where `-wal`/`-shm` were removed on close)
+    /// with plain `SQLITE_OPEN_READONLY` fails on first `sqlite3_prepare_v2` with `SQLITE_CANTOPEN (14)`.
+    /// Using `mode=ro&immutable=1` when no `-wal`/`-shm` exists reads closed WAL DBs cleanly; when `-wal` or `-shm`
+    /// is active, normal read-only open reads live uncommitted WAL frames (with immutable fallback on close races).
+    private static func withReadOnlySQLite<T>(
+        at dbPath: String,
+        busyTimeoutMs: Int32,
+        body: (OpaquePointer) -> T?
+    ) -> T? {
+        let walSig = fileStatSignature(dbPath + "-wal")
+        let shmSig = fileStatSignature(dbPath + "-shm")
+        let preferImmutable = (walSig.size == 0 && shmSig.size == 0)
+
+        func runNormal() -> T? {
+            var db: OpaquePointer?
+            guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
+                  let handle = db else {
+                if let db { sqlite3_close(db) }
+                return nil
+            }
+            defer { sqlite3_close(handle) }
+            sqlite3_busy_timeout(handle, busyTimeoutMs)
+            return body(handle)
+        }
+
+        func runImmutable() -> T? {
+            guard let encoded = dbPath.addingPercentEncoding(withAllowedCharacters: sqliteURIPathAllowed) else {
+                return nil
+            }
+            let uri = "file:\(encoded)?mode=ro&immutable=1"
+            var db: OpaquePointer?
+            guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
+                  let handle = db else {
+                if let db { sqlite3_close(db) }
+                return nil
+            }
+            defer { sqlite3_close(handle) }
+            sqlite3_busy_timeout(handle, busyTimeoutMs)
+            return body(handle)
+        }
+
+        if preferImmutable {
+            return runImmutable() ?? runNormal()
+        } else {
+            return runNormal() ?? runImmutable()
+        }
+    }
+
     private static func queryCodexSQLite(
         dbPath: String,
         range: UsageTimeRange,
@@ -848,14 +900,17 @@ public actor LocalUsageCostScanner {
         now: TimeInterval
     ) -> SQLiteCodexAggregate? {
         guard FileManager.default.isReadableFile(atPath: dbPath) else { return nil }
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
-              let db else {
-            if let db { sqlite3_close(db) }
-            return nil
+        return withReadOnlySQLite(at: dbPath, busyTimeoutMs: 500) { db in
+            queryCodexSQLiteHandle(db: db, range: range, cutoff: cutoff, now: now)
         }
-        defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 500)
+    }
+
+    private static func queryCodexSQLiteHandle(
+        db: OpaquePointer,
+        range: UsageTimeRange,
+        cutoff: TimeInterval,
+        now: TimeInterval
+    ) -> SQLiteCodexAggregate? {
 
         var agg = SQLiteCodexAggregate(
             bucketUSD: Array(repeating: 0, count: range.bucketCount),
@@ -2199,21 +2254,15 @@ public actor LocalUsageCostScanner {
         let dbPath = agyRoot + "/conversations/" + sessionID + ".db"
         guard FileManager.default.isReadableFile(atPath: dbPath) else { return [:] }
 
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
-              let db else {
-            if let db { sqlite3_close(db) }
-            return [:]
-        }
-        defer { sqlite3_close(db) }
-        // Never block on a live Antigravity writer.
-        sqlite3_busy_timeout(db, 0)
-
-        var stepToGen: [Int: Int64] = [:]
-        var neededGens: Set<Int64> = []
-        var stepStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT idx, metadata FROM steps WHERE step_type = 15", -1, &stepStmt, nil) == SQLITE_OK,
-           let stepStmt {
+        // Never block on a live Antigravity writer (busy_timeout = 0), and support closed WAL DBs without `-shm`.
+        return withReadOnlySQLite(at: dbPath, busyTimeoutMs: 0) { db -> [Int: AntigravityNativeGeneration]? in
+            var stepToGen: [Int: Int64] = [:]
+            var neededGens: Set<Int64> = []
+            var stepStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT idx, metadata FROM steps WHERE step_type = 15", -1, &stepStmt, nil) == SQLITE_OK,
+                  let stepStmt else {
+                return nil
+            }
             defer { sqlite3_finalize(stepStmt) }
             while sqlite3_step(stepStmt) == SQLITE_ROW {
                 let stepIdx = Int(sqlite3_column_int64(stepStmt, 0))
@@ -2227,34 +2276,34 @@ public actor LocalUsageCostScanner {
                     neededGens.insert(genIdx)
                 }
             }
-        }
-        guard !neededGens.isEmpty else { return [:] }
+            guard !neededGens.isEmpty else { return [:] }
 
-        var genByIndex: [Int64: AntigravityNativeGeneration] = [:]
-        var genStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT idx, data FROM gen_metadata", -1, &genStmt, nil) == SQLITE_OK,
-           let genStmt {
-            defer { sqlite3_finalize(genStmt) }
-            while sqlite3_step(genStmt) == SQLITE_ROW {
-                let genIdx = sqlite3_column_int64(genStmt, 0)
-                guard neededGens.contains(genIdx),
-                      let blobPtr = sqlite3_column_blob(genStmt, 1) else { continue }
-                let blobLen = Int(sqlite3_column_bytes(genStmt, 1))
-                guard blobLen > 0 else { continue }
-                let bytes = UnsafeRawBufferPointer(start: blobPtr, count: blobLen)
-                if let parsed = decodeProtobufGenerationMetadata(bytes) {
-                    genByIndex[genIdx] = parsed
+            var genByIndex: [Int64: AntigravityNativeGeneration] = [:]
+            var genStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT idx, data FROM gen_metadata", -1, &genStmt, nil) == SQLITE_OK,
+               let genStmt {
+                defer { sqlite3_finalize(genStmt) }
+                while sqlite3_step(genStmt) == SQLITE_ROW {
+                    let genIdx = sqlite3_column_int64(genStmt, 0)
+                    guard neededGens.contains(genIdx),
+                          let blobPtr = sqlite3_column_blob(genStmt, 1) else { continue }
+                    let blobLen = Int(sqlite3_column_bytes(genStmt, 1))
+                    guard blobLen > 0 else { continue }
+                    let bytes = UnsafeRawBufferPointer(start: blobPtr, count: blobLen)
+                    if let parsed = decodeProtobufGenerationMetadata(bytes) {
+                        genByIndex[genIdx] = parsed
+                    }
                 }
             }
-        }
 
-        var result: [Int: AntigravityNativeGeneration] = [:]
-        for (stepIdx, genIdx) in stepToGen {
-            if let gen = genByIndex[genIdx] {
-                result[stepIdx] = gen
+            var result: [Int: AntigravityNativeGeneration] = [:]
+            for (stepIdx, genIdx) in stepToGen {
+                if let gen = genByIndex[genIdx] {
+                    result[stepIdx] = gen
+                }
             }
-        }
-        return result
+            return result
+        } ?? [:]
     }
 
     private static func readProtobufVarint(_ buf: UnsafeRawBufferPointer, pos: inout Int) -> UInt64? {
