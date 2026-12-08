@@ -106,15 +106,70 @@ public struct CycleWindowUsage: Equatable, Sendable {
     }
 }
 
+/// Aggregate latency & generation speed statistics computed with CC Switch's exact methodology:
+/// - Exact native timing (Antigravity `conversations/<id>.db`): TTFT median (`first_token_ms`) and
+///   pure streaming TPS (`Σ output_tokens / Σ (streaming_ms / 1000)`, min 100 output tokens, min 100ms).
+/// - Session-log estimated timing (Codex & Claude JSONL): TTFT median and full-duration TPS
+///   (`Σ output_tokens / Σ (latency_ms / 1000)`, min 200 output tokens, min 1000ms), marked `isEstimated = true` (`≈`).
+public struct PerformanceStats: Equatable, Sendable {
+    public let ttftMedianMs: Double?
+    public let ttftP95Ms: Double?
+    public let ttftSampleCount: Int
+    public let tps: Double?
+    public let speedOutputTokens: Int64
+    public let speedDurationMs: Int64
+    public let speedSampleCount: Int
+    public let isEstimated: Bool
+
+    public init(
+        ttftMedianMs: Double? = nil,
+        ttftP95Ms: Double? = nil,
+        ttftSampleCount: Int = 0,
+        tps: Double? = nil,
+        speedOutputTokens: Int64 = 0,
+        speedDurationMs: Int64 = 0,
+        speedSampleCount: Int = 0,
+        isEstimated: Bool = true
+    ) {
+        self.ttftMedianMs = ttftMedianMs
+        self.ttftP95Ms = ttftP95Ms
+        self.ttftSampleCount = ttftSampleCount
+        self.tps = tps
+        self.speedOutputTokens = speedOutputTokens
+        self.speedDurationMs = speedDurationMs
+        self.speedSampleCount = speedSampleCount
+        self.isEstimated = isEstimated
+    }
+
+    public static let empty = PerformanceStats()
+
+    public var hasAnyMetric: Bool {
+        ttftMedianMs != nil || tps != nil
+    }
+}
+
 public struct ModelUsageShare: Equatable, Sendable {
     public let name: String
     public let usd: Double
     public let tokens: Int64
+    public let ttftMedianMs: Double?
+    public let tps: Double?
+    public let isTimingEstimated: Bool
 
-    public init(name: String, usd: Double, tokens: Int64) {
+    public init(
+        name: String,
+        usd: Double,
+        tokens: Int64,
+        ttftMedianMs: Double? = nil,
+        tps: Double? = nil,
+        isTimingEstimated: Bool = true
+    ) {
         self.name = name
         self.usd = usd
         self.tokens = tokens
+        self.ttftMedianMs = ttftMedianMs
+        self.tps = tps
+        self.isTimingEstimated = isTimingEstimated
     }
 
     public var shortName: String {
@@ -138,6 +193,7 @@ public struct RoutedModelUsageSummary: Equatable, Sendable {
     public let requests: Int
     public let buckets: [UsageChartBucket]
     public let topModels: [ModelUsageShare]
+    public let performance: PerformanceStats
 
     public init(
         label: String,
@@ -150,7 +206,8 @@ public struct RoutedModelUsageSummary: Equatable, Sendable {
         unpricedTokens: Int64,
         requests: Int,
         buckets: [UsageChartBucket] = [],
-        topModels: [ModelUsageShare] = []
+        topModels: [ModelUsageShare] = [],
+        performance: PerformanceStats = .empty
     ) {
         self.label = label
         self.usd = usd
@@ -163,6 +220,7 @@ public struct RoutedModelUsageSummary: Equatable, Sendable {
         self.requests = requests
         self.buckets = buckets
         self.topModels = topModels
+        self.performance = performance
     }
 
     public var cacheHitRate: Double? {
@@ -185,6 +243,7 @@ public struct ProviderCostSummary: Equatable, Sendable {
     public let requests: Int
     public let buckets: [UsageChartBucket]
     public let topModels: [ModelUsageShare]
+    public let performance: PerformanceStats
     public let routedUsage: RoutedModelUsageSummary?
     public let periodStart: Date?
     public let periodEnd: Date?
@@ -203,6 +262,7 @@ public struct ProviderCostSummary: Equatable, Sendable {
         requests: Int,
         buckets: [UsageChartBucket] = [],
         topModels: [ModelUsageShare] = [],
+        performance: PerformanceStats = .empty,
         routedUsage: RoutedModelUsageSummary? = nil,
         periodStart: Date? = nil,
         periodEnd: Date? = nil,
@@ -220,6 +280,7 @@ public struct ProviderCostSummary: Equatable, Sendable {
         self.requests = requests
         self.buckets = buckets
         self.topModels = topModels
+        self.performance = performance
         self.routedUsage = routedUsage
         self.periodStart = periodStart
         self.periodEnd = periodEnd
@@ -281,6 +342,15 @@ public actor LocalUsageCostScanner {
     private struct FileStamp: Equatable, Sendable {
         let mtime: TimeInterval
         let size: Int64
+        let extraMtime: TimeInterval
+        let extraSize: Int64
+
+        init(mtime: TimeInterval, size: Int64, extraMtime: TimeInterval = 0, extraSize: Int64 = 0) {
+            self.mtime = mtime
+            self.size = size
+            self.extraMtime = extraMtime
+            self.extraSize = extraSize
+        }
     }
 
     private struct UsageEvent: Sendable {
@@ -293,6 +363,9 @@ public actor LocalUsageCostScanner {
         let output: Int64
         let precomputedUSD: Double?
         let precomputedPriced: Bool?
+        let latencyMs: Int64?
+        let firstTokenMs: Int64?
+        let isExactTiming: Bool
 
         init(
             timestamp: TimeInterval,
@@ -303,7 +376,10 @@ public actor LocalUsageCostScanner {
             cacheWrite1h: Int64 = 0,
             output: Int64,
             precomputedUSD: Double? = nil,
-            precomputedPriced: Bool? = nil
+            precomputedPriced: Bool? = nil,
+            latencyMs: Int64? = nil,
+            firstTokenMs: Int64? = nil,
+            isExactTiming: Bool = false
         ) {
             self.timestamp = timestamp
             self.model = model
@@ -314,6 +390,9 @@ public actor LocalUsageCostScanner {
             self.output = output
             self.precomputedUSD = precomputedUSD
             self.precomputedPriced = precomputedPriced
+            self.latencyMs = latencyMs
+            self.firstTokenMs = firstTokenMs
+            self.isExactTiming = isExactTiming
         }
     }
 
@@ -337,7 +416,7 @@ public actor LocalUsageCostScanner {
 
     private let homeDirectory: URL
     private var fileCache: [String: CachedFile] = [:]
-    private let maxCachedFiles = 512
+    private let maxCachedFiles = 2048
     private var summaryCache: [CacheKey: ProviderCostSummary] = [:]
     private var cycleCache: [CycleCacheKey: CycleWindowUsage] = [:]
 
@@ -683,11 +762,12 @@ public actor LocalUsageCostScanner {
         }
         let sessionsRoot = codexHome.appendingPathComponent("sessions", isDirectory: true)
 
-        // If SQLite exists, only scan session files modified after the DB's latest indexed timestamp!
-        let fileCutoff = sqliteResult.map { max(cutoff, $0.maxIndexedTimestamp - 60) } ?? cutoff
-        let files = findRecentCodexFiles(sessionsRoot: sessionsRoot.path, cutoff: fileCutoff)
+        // When SQLite exists, still parse Codex JSONL files in [cutoff, now] (cached by mtime+size)
+        // to overlay newer spend events AND extract TTFT/TPS timing metrics across the selected range.
+        let files = findRecentCodexFiles(sessionsRoot: sessionsRoot.path, cutoff: cutoff)
 
         var overlayEvents: [UsageEvent] = []
+        var timingEvents: [UsageEvent] = []
         var updates: [String: CachedFile] = [:]
         let minOverlayTimestamp = sqliteResult?.maxIndexedTimestamp ?? cutoff
 
@@ -700,8 +780,13 @@ public actor LocalUsageCostScanner {
                 parsed = parseCodexSession(at: path)
                 updates[path] = CachedFile(stamp: stamp, events: parsed, lastAccessed: now)
             }
-            for event in parsed where event.timestamp > minOverlayTimestamp && event.timestamp >= cutoff && event.timestamp <= now + 60 {
-                overlayEvents.append(event)
+            for event in parsed where event.timestamp >= cutoff && event.timestamp <= now + 60 {
+                if sqliteResult == nil || event.timestamp > minOverlayTimestamp {
+                    overlayEvents.append(event)
+                }
+                if sqliteResult != nil, event.latencyMs != nil || event.firstTokenMs != nil {
+                    timingEvents.append(event)
+                }
             }
         }
 
@@ -710,6 +795,7 @@ public actor LocalUsageCostScanner {
             let merged = mergeCodexSQLite(
                 db,
                 withOverlay: overlayEvents,
+                timingEvents: timingEvents,
                 range: range,
                 cutoff: effectiveCutoff,
                 now: now,
@@ -889,6 +975,7 @@ public actor LocalUsageCostScanner {
     private static func mergeCodexSQLite(
         _ base: SQLiteCodexAggregate,
         withOverlay events: [UsageEvent],
+        timingEvents: [UsageEvent],
         range: UsageTimeRange,
         cutoff: TimeInterval,
         now: TimeInterval,
@@ -931,6 +1018,9 @@ public actor LocalUsageCostScanner {
             }
         }
 
+        let overallPerf = computePerformanceStats(from: timingEvents)
+        let perModelPerf = computePerModelPerformanceStats(from: timingEvents)
+
         let labels = bucketLabels(range: range, cutoff: cutoff, now: now)
         let buckets = (0..<range.bucketCount).map {
             UsageChartBucket(
@@ -942,7 +1032,17 @@ public actor LocalUsageCostScanner {
             )
         }
         let topModels = agg.modelTotals
-            .map { ModelUsageShare(name: $0.key, usd: $0.value.usd, tokens: $0.value.tokens) }
+            .map { key, val -> ModelUsageShare in
+                let mp = perModelPerf[key]
+                return ModelUsageShare(
+                    name: key,
+                    usd: val.usd,
+                    tokens: val.tokens,
+                    ttftMedianMs: mp?.ttftMedianMs,
+                    tps: mp?.tps,
+                    isTimingEstimated: mp?.isEstimated ?? true
+                )
+            }
             .sorted { lhs, rhs in lhs.usd != rhs.usd ? lhs.usd > rhs.usd : lhs.tokens > rhs.tokens }
             .prefix(20)
         let resolvedStart = periodStart ?? earliestOverlay ?? cutoff
@@ -960,6 +1060,7 @@ public actor LocalUsageCostScanner {
             requests: agg.requests,
             buckets: buckets,
             topModels: Array(topModels),
+            performance: overallPerf,
             periodStart: Date(timeIntervalSince1970: resolvedStart),
             periodEnd: Date(timeIntervalSince1970: now),
             computedAt: Date(timeIntervalSince1970: now)
@@ -1089,7 +1190,7 @@ public actor LocalUsageCostScanner {
         var updates: [String: CachedFile] = [:]
         var timelineCache: [String: AntigravityModelTimeline] = [:]
         // Keep cache bounded cleanly when there are thousands of CLI transcripts.
-        let shouldCacheUpdates = files.count <= 256
+        let shouldCacheUpdates = files.count <= 2048
         var firstTS: TimeInterval?
         var firstRoutedTS: TimeInterval?
         for item in files {
@@ -1142,7 +1243,8 @@ public actor LocalUsageCostScanner {
                 unpricedTokens: agg.unpricedTokens,
                 requests: agg.requests,
                 buckets: agg.buckets,
-                topModels: agg.topModels
+                topModels: agg.topModels,
+                performance: agg.performance
             )
         }
         return (
@@ -1239,6 +1341,7 @@ public actor LocalUsageCostScanner {
     ) -> [(String, FileStamp)] {
         guard let dir = opendir(brainRoot) else { return [] }
         defer { closedir(dir) }
+        let agyRoot = (brainRoot as NSString).deletingLastPathComponent
         var results: [(String, FileStamp)] = []
         while let entry = readdir(dir) {
             let dtype = Int32(entry.pointee.d_type)
@@ -1249,10 +1352,26 @@ public actor LocalUsageCostScanner {
             if name == "." || name == ".." { continue }
             let transcript = brainRoot + "/" + name + "/.system_generated/logs/transcript.jsonl"
             if let stamp = recentStamp(transcript, cutoff: cutoff) {
-                results.append((transcript, stamp))
+                let dbPath = agyRoot + "/conversations/" + name + ".db"
+                let dbSig = fileStatSignature(dbPath)
+                let walSig = fileStatSignature(dbPath + "-wal")
+                let combined = FileStamp(
+                    mtime: stamp.mtime,
+                    size: stamp.size,
+                    extraMtime: max(dbSig.mtime, walSig.mtime),
+                    extraSize: dbSig.size &+ walSig.size
+                )
+                results.append((transcript, combined))
             }
         }
         return results
+    }
+
+    private static func fileStatSignature(_ path: String) -> (mtime: TimeInterval, size: Int64) {
+        var st = stat()
+        guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return (0, 0) }
+        let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000
+        return (mtime, Int64(st.st_size))
     }
 
     // MARK: - Low-Allocation POSIX Line Reader
@@ -1347,6 +1466,7 @@ public actor LocalUsageCostScanner {
             let type: String?
             let model: String?
             let info: Info?
+            let usage: Usage?
         }
 
         struct Info: Decodable {
@@ -1362,6 +1482,12 @@ public actor LocalUsageCostScanner {
     }
 
     private struct ClaudeRow: Decodable {
+        let type: String?
+        let uuid: String?
+        let parentUuid: String?
+        let requestRef: String?
+        let apiBlockIndex: Int?
+        let thinkingDurationMs: Int64?
         let timestamp: String?
         let message: Message?
 
@@ -1369,6 +1495,24 @@ public actor LocalUsageCostScanner {
             let id: String?
             let model: String?
             let usage: Usage?
+            let content: FirstContentBlockType?
+        }
+
+        struct FirstContentBlockType: Decodable {
+            let type: String?
+
+            init(from decoder: Decoder) throws {
+                if var arr = try? decoder.unkeyedContainer(),
+                   let first = try? arr.decode(BlockTypeOnly.self) {
+                    self.type = first.type
+                } else {
+                    self.type = nil
+                }
+            }
+
+            private struct BlockTypeOnly: Decodable {
+                let type: String?
+            }
         }
 
         struct Usage: Decodable {
@@ -1385,9 +1529,35 @@ public actor LocalUsageCostScanner {
         }
     }
 
+    private struct ClaudeChainNodeRow: Decodable {
+        let type: String?
+        let uuid: String?
+        let parentUuid: String?
+        let timestamp: String?
+        let id: String?
+    }
+
     private static let codexTurnBytes = Array("\"turn_context\"".utf8)
     private static let codexTokenBytes = Array("\"token_count\"".utf8)
+    private static let codexUsageRecordBytes = Array("\"token_usage_record\"".utf8)
+    private static let codexResponseItemBytes = Array("\"response_item\"".utf8)
+    private static let codexTaskStartedBytes = Array("\"task_started\"".utf8)
+    private static let codexTurnAbortedBytes = Array("\"turn_aborted\"".utf8)
+    private static let codexItemCompletedBytes = Array("\"item_completed\"".utf8)
+    private static let codexPayloadObjBytes = Array("\"payload\":{".utf8)
+    private static let codexItemObjBytes = Array("\"item\":{".utf8)
+    private static let codexTimestampKey = Array("\"timestamp\":".utf8)
+    private static let codexTypeKey = Array("\"type\":".utf8)
+    private static let codexRoleKey = Array("\"role\":".utf8)
+    private static let codexStartedAtMsKey = Array("\"started_at_ms\":".utf8)
+
     private static let claudeUsageBytes = Array("\"usage\"".utf8)
+    private static let claudeApiRequestBytes = Array("\"api-request\"".utf8)
+    private static let claudeUuidBytes = Array("\"uuid\":".utf8)
+    private static let claudeUuidKey = Array("\"uuid\":".utf8)
+    private static let claudeParentUuidKey = Array("\"parentUuid\":".utf8)
+    private static let claudeAttachmentBytes = Array("\"attachment\"".utf8)
+
     private static let agyPlannerBytes = Array("\"PLANNER_RESPONSE\"".utf8)
     private static let agyUserInputBytes = Array("\"USER_INPUT\"".utf8)
     private static let agySystemMessageBytes = Array("\"SYSTEM_MESSAGE\"".utf8)
@@ -1406,9 +1576,116 @@ public actor LocalUsageCostScanner {
     private static let agyThinkingKey = Array("\"thinking\":".utf8)
     private static let agyToolCallsKey = Array("\"tool_calls\":".utf8)
 
+    private static let minPlausibleLatencyMs: Int64 = 100
+    private static let maxPlausibleLatencyMs: Int64 = 60 * 60 * 1000
+    private static let exactSpeedMinOutputTokens: Int64 = 100
+    private static let exactSpeedMinGenerationMs: Int64 = 100
+    private static let estSpeedMinOutputTokens: Int64 = 200
+    private static let estSpeedMinDurationMs: Int64 = 1_000
+    private static let speedMaxTPS: Int64 = 10_000
+    private static let sameFlushSlackMs: Int64 = 100
+
+    private static func estimatedLatencyMs(startMs: Int64, endMs: Int64) -> Int64? {
+        let delta = endMs - startMs
+        return (minPlausibleLatencyMs...maxPlausibleLatencyMs).contains(delta) ? delta : nil
+    }
+
+    private static func estimatedFirstTokenMs(startMs: Int64, firstOutputMs: Int64, latencyMs: Int64) -> Int64? {
+        let ttft = firstOutputMs - startMs
+        return (ttft > 0 && ttft <= latencyMs) ? ttft : nil
+    }
+
     private struct AntigravityModelTimeline {
         let parentID: String?
         let entries: [(timestamp: TimeInterval, model: String)]
+    }
+
+    /// Reconstructs per-request latency and TTFT from Codex JSONL event order (adapted from CC Switch's `RequestTimer`).
+    private struct CodexRequestTimer {
+        var lastBoundaryMs: Int64?
+        var lastTokenCountMs: Int64?
+        var requestStartMs: Int64?
+        var lastModelOutputMs: Int64?
+        var toolOutputAfterModelOutputMs: Int64?
+        var usageRecord: (timestampMs: Int64, input: Int64, cached: Int64, output: Int64)?
+        var firstOutputMs: Int64?
+
+        mutating func observeBoundary(_ tsMs: Int64) {
+            lastBoundaryMs = max(lastBoundaryMs ?? tsMs, tsMs)
+        }
+
+        mutating func observeToolOutput(_ tsMs: Int64) {
+            lastBoundaryMs = max(lastBoundaryMs ?? tsMs, tsMs)
+            if lastModelOutputMs != nil {
+                toolOutputAfterModelOutputMs = tsMs
+            }
+        }
+
+        mutating func observeModelOutput(_ tsMs: Int64) {
+            if requestStartMs == nil, let lastTC = lastTokenCountMs, tsMs - lastTC <= sameFlushSlackMs {
+                return
+            }
+            if requestStartMs == nil {
+                requestStartMs = lastBoundaryMs
+            }
+            lastModelOutputMs = tsMs
+            toolOutputAfterModelOutputMs = nil
+        }
+
+        mutating func observeOutputItemStarted(_ startedAtMs: Int64) {
+            firstOutputMs = firstOutputMs.map { min($0, startedAtMs) } ?? startedAtMs
+        }
+
+        mutating func observeTurnReset(_ tsMs: Int64) {
+            lastBoundaryMs = max(lastBoundaryMs ?? tsMs, tsMs)
+            requestStartMs = nil
+            lastModelOutputMs = nil
+            toolOutputAfterModelOutputMs = nil
+            usageRecord = nil
+            firstOutputMs = nil
+        }
+
+        mutating func finishRequest(
+            tokenCountMs: Int64?,
+            lastInput: Int64?,
+            lastCached: Int64?,
+            lastOutput: Int64?
+        ) -> (latencyMs: Int64, firstTokenMs: Int64?)? {
+            let startMs = requestStartMs ?? lastBoundaryMs
+            let firstOut = firstOutputMs
+            let recordEndMs: Int64? = {
+                guard let rec = usageRecord else { return nil }
+                if let lastInput, let lastCached, let lastOutput {
+                    return (rec.input == lastInput && rec.cached == lastCached && rec.output == lastOutput) ? rec.timestampMs : nil
+                }
+                return rec.timestampMs
+            }()
+            let waitedForTools: Bool = {
+                guard let toolMs = toolOutputAfterModelOutputMs else { return false }
+                guard let tcMs = tokenCountMs else { return true }
+                return tcMs - toolMs <= sameFlushSlackMs
+            }()
+            let endMs = recordEndMs ?? (waitedForTools ? lastModelOutputMs : tokenCountMs)
+
+            if let tokenCountMs {
+                lastBoundaryMs = max(lastBoundaryMs ?? tokenCountMs, tokenCountMs)
+            }
+            lastTokenCountMs = tokenCountMs
+            requestStartMs = nil
+            lastModelOutputMs = nil
+            toolOutputAfterModelOutputMs = nil
+            usageRecord = nil
+            firstOutputMs = nil
+
+            guard let startMs, let endMs,
+                  let latencyMs = LocalUsageCostScanner.estimatedLatencyMs(startMs: startMs, endMs: endMs) else {
+                return nil
+            }
+            let ttft = firstOut.flatMap {
+                LocalUsageCostScanner.estimatedFirstTokenMs(startMs: startMs, firstOutputMs: $0, latencyMs: latencyMs)
+            }
+            return (latencyMs, ttft)
+        }
     }
 
     private static func parseCodexSession(at path: String) -> [UsageEvent] {
@@ -1419,18 +1696,103 @@ public actor LocalUsageCostScanner {
         var prevCached: Int64 = 0
         var prevOutput: Int64 = 0
         var hasPrevious = false
+        var timer = CodexRequestTimer()
 
-        forEachMatchingLine(at: path, needles: [codexTurnBytes, codexTokenBytes]) { raw in
-            guard let base = raw.baseAddress else { return }
-            let line = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: raw.count, deallocator: .none)
-            guard let row = try? decoder.decode(CodexRow.self, from: line),
-                  let payload = row.payload else { return }
+        let needles = [
+            codexTurnBytes,
+            codexTokenBytes,
+            codexUsageRecordBytes,
+            codexResponseItemBytes,
+            codexTaskStartedBytes,
+            codexTurnAbortedBytes,
+            codexItemCompletedBytes,
+        ]
 
-            if row.type == "turn_context" {
-                if let model = payload.model, !model.isEmpty { currentModel = model }
+        forEachMatchingLine(at: path, needles: needles) { raw in
+            guard let base = raw.baseAddress, raw.count > 0 else { return }
+            let headLen = min(raw.count, 512)
+            let head = UnsafeRawBufferPointer(start: base, count: headLen)
+            let payloadOffset = findIndex(in: head, needle: codexPayloadObjBytes)
+            let envelope = payloadOffset.map { UnsafeRawBufferPointer(start: base, count: $0) } ?? head
+            let payloadHead: UnsafeRawBufferPointer? = payloadOffset.map {
+                UnsafeRawBufferPointer(start: base.advanced(by: $0), count: headLen - $0)
+            }
+
+            guard let rowType = extractString(envelope, key: codexTypeKey) else { return }
+            let headerTSMs: Int64? = extractString(envelope, key: codexTimestampKey)
+                .flatMap { QuotaFormatters.parseISO8601($0)?.timeIntervalSince1970 }
+                .map { Int64(($0 * 1000.0).rounded()) }
+
+            switch rowType {
+            case "turn_context":
+                if let tsMs = headerTSMs { timer.observeBoundary(tsMs) }
+                let line = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: raw.count, deallocator: .none)
+                if let row = try? decoder.decode(CodexRow.self, from: line),
+                   let model = row.payload?.model, !model.isEmpty {
+                    currentModel = model
+                }
+                return
+
+            case "token_usage_record":
+                if let tsMs = headerTSMs {
+                    let line = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: raw.count, deallocator: .none)
+                    if let row = try? decoder.decode(CodexRow.self, from: line),
+                       let usage = row.payload?.usage {
+                        let inTok = max(0, usage.input_tokens ?? 0)
+                        let cachedTok = max(0, usage.cached_input_tokens ?? 0)
+                        let outTok = max(0, usage.output_tokens ?? 0)
+                        timer.usageRecord = (tsMs, inTok, cachedTok, outTok)
+                    }
+                }
+                return
+
+            case "response_item":
+                guard let tsMs = headerTSMs,
+                      let pHead = payloadHead,
+                      let itemType = extractString(pHead, key: codexTypeKey) else { return }
+                if itemType == "message" {
+                    if extractString(pHead, key: codexRoleKey) == "assistant" {
+                        timer.observeModelOutput(tsMs)
+                    } else {
+                        timer.observeBoundary(tsMs)
+                    }
+                } else if itemType == "reasoning" || itemType.hasSuffix("_call") {
+                    timer.observeModelOutput(tsMs)
+                } else if itemType.hasSuffix("_output") {
+                    timer.observeToolOutput(tsMs)
+                }
+                return
+
+            case "event_msg":
+                guard let pHead = payloadHead,
+                      let evtType = extractString(pHead, key: codexTypeKey) else { return }
+                if evtType == "task_started" || evtType == "turn_aborted" {
+                    if let tsMs = headerTSMs { timer.observeTurnReset(tsMs) }
+                    return
+                }
+                if evtType == "item_completed" {
+                    if let itemPos = findIndex(in: pHead, needle: codexItemObjBytes),
+                       let pBase = pHead.baseAddress {
+                        let itemHead = UnsafeRawBufferPointer(start: pBase.advanced(by: itemPos), count: pHead.count - itemPos)
+                        let completedKind = extractString(itemHead, key: codexTypeKey)
+                        if (completedKind == "Reasoning" || completedKind == "AgentMessage"),
+                           let startedAtMs = extractInt64(raw, key: codexStartedAtMsKey) {
+                            timer.observeOutputItemStarted(startedAtMs)
+                        }
+                    }
+                    return
+                }
+                guard evtType == "token_count" else { return }
+
+            default:
                 return
             }
-            guard row.type == "event_msg", payload.type == "token_count", let info = payload.info else { return }
+
+            let line = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: raw.count, deallocator: .none)
+            guard let row = try? decoder.decode(CodexRow.self, from: line),
+                  let payload = row.payload,
+                  payload.type == "token_count",
+                  let info = payload.info else { return }
 
             let total = info.total_token_usage
             let last = info.last_token_usage
@@ -1472,29 +1834,117 @@ public actor LocalUsageCostScanner {
 
             guard let tsString = row.timestamp,
                   let ts = QuotaFormatters.parseISO8601(tsString)?.timeIntervalSince1970 else { return }
+            let tcMs = Int64((ts * 1000.0).rounded())
+            let timing = timer.finishRequest(
+                tokenCountMs: tcMs,
+                lastInput: last.map { max(0, $0.input_tokens ?? 0) },
+                lastCached: last.map { max(0, $0.cached_input_tokens ?? 0) },
+                lastOutput: last.map { max(0, $0.output_tokens ?? 0) }
+            )
 
             events.append(UsageEvent(
                 timestamp: ts,
                 model: currentModel,
                 uncachedInput: reqUncached,
                 cachedInput: reqCached,
-                output: reqOut
+                output: reqOut,
+                latencyMs: timing?.latencyMs,
+                firstTokenMs: timing?.firstTokenMs,
+                isExactTiming: false
             ))
         }
         return events
+    }
+
+    private struct ClaudeChainNode {
+        let parent: String?
+        let timestampMs: Int64?
+        let isAttachment: Bool
+    }
+
+    private struct ClaudeMessageTiming {
+        let firstParent: String?
+        let requestRef: String?
+        let startsAtFirstBlock: Bool
+        let firstOutputMs: Int64?
+        var endMs: Int64?
     }
 
     private static func parseClaudeSession(at path: String) -> [UsageEvent] {
         let decoder = JSONDecoder()
         var byMessageID: [String: UsageEvent] = [:]
         var anonymous: [UsageEvent] = []
+        var chainNodes: [String: ClaudeChainNode] = [:]
+        var apiRequests: [String: Int64] = [:]
+        var messageTimings: [String: ClaudeMessageTiming] = [:]
 
-        forEachMatchingLine(at: path, needles: [claudeUsageBytes]) { raw in
-            guard let base = raw.baseAddress else { return }
+        forEachMatchingLine(at: path, needles: [claudeUsageBytes, claudeApiRequestBytes, claudeUuidBytes]) { raw in
+            guard let base = raw.baseAddress, raw.count > 0 else { return }
+
+            // 1. Fast path for `api-request` rows (small lines recording exact request send timestamp).
+            if containsBytes(raw, needle: claudeApiRequestBytes) && !containsBytes(raw, needle: claudeUsageBytes) {
+                let head = UnsafeRawBufferPointer(start: base, count: min(raw.count, 512))
+                if extractString(head, key: codexTypeKey) == "api-request" {
+                    let line = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: raw.count, deallocator: .none)
+                    if let reqRow = try? decoder.decode(ClaudeChainNodeRow.self, from: line),
+                       reqRow.type == "api-request",
+                       let reqID = reqRow.id, !reqID.isEmpty,
+                       let tsStr = reqRow.timestamp,
+                       let ts = QuotaFormatters.parseISO8601(tsStr)?.timeIntervalSince1970 {
+                        apiRequests[reqID] = Int64((ts * 1000.0).rounded())
+                    }
+                    return
+                }
+            }
+
+            // 2. Non-usage conversation chain rows (`user`, `attachment`, `system`, etc.) — zero-JSONDecoder on large lines.
+            if !containsBytes(raw, needle: claudeUsageBytes) {
+                if raw.count <= 4_096 {
+                    let line = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: raw.count, deallocator: .none)
+                    if let node = try? decoder.decode(ClaudeChainNodeRow.self, from: line),
+                       let uuid = node.uuid, !uuid.isEmpty {
+                        let tsMs = node.timestamp
+                            .flatMap { QuotaFormatters.parseISO8601($0)?.timeIntervalSince1970 }
+                            .map { Int64(($0 * 1000.0).rounded()) }
+                        chainNodes[uuid] = ClaudeChainNode(
+                            parent: node.parentUuid,
+                            timestampMs: tsMs,
+                            isAttachment: node.type == "attachment"
+                        )
+                    }
+                } else {
+                    let prefix = UnsafeRawBufferPointer(start: base, count: min(raw.count, 512))
+                    let tailLen = min(raw.count, 2_048)
+                    let tail = UnsafeRawBufferPointer(start: base.advanced(by: raw.count - tailLen), count: tailLen)
+                    if let uuid = extractString(tail, key: claudeUuidKey) ?? extractString(prefix, key: claudeUuidKey),
+                       !uuid.isEmpty {
+                        let parent = extractString(prefix, key: claudeParentUuidKey) ?? extractString(tail, key: claudeParentUuidKey)
+                        let tsMs = (extractString(tail, key: codexTimestampKey) ?? extractString(prefix, key: codexTimestampKey))
+                            .flatMap { QuotaFormatters.parseISO8601($0)?.timeIntervalSince1970 }
+                            .map { Int64(($0 * 1000.0).rounded()) }
+                        let isAttach = extractString(tail, key: codexTypeKey) == "attachment"
+                            || extractString(prefix, key: codexTypeKey) == "attachment"
+                        chainNodes[uuid] = ClaudeChainNode(parent: parent, timestampMs: tsMs, isAttachment: isAttach)
+                    }
+                }
+                return
+            }
+
+            // 3. Assistant usage rows.
             let line = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: raw.count, deallocator: .none)
-            guard let row = try? decoder.decode(ClaudeRow.self, from: line),
-                  let message = row.message,
-                  let usage = message.usage else { return }
+            guard let row = try? decoder.decode(ClaudeRow.self, from: line) else { return }
+
+            let ts = row.timestamp.flatMap { QuotaFormatters.parseISO8601($0)?.timeIntervalSince1970 }
+            let tsMs = ts.map { Int64(($0 * 1000.0).rounded()) }
+            if let uuid = row.uuid, !uuid.isEmpty {
+                chainNodes[uuid] = ClaudeChainNode(
+                    parent: row.parentUuid,
+                    timestampMs: tsMs,
+                    isAttachment: row.type == "attachment"
+                )
+            }
+
+            guard let message = row.message, let usage = message.usage else { return }
 
             let model = message.model?.trimmingCharacters(in: .whitespacesAndNewlines)
             if model == "<synthetic>" { return }
@@ -1510,8 +1960,7 @@ public actor LocalUsageCostScanner {
             let effectiveCw5m = (cw5m + cw1h == 0 && cacheCreationTotal > 0) ? cacheCreationTotal : cw5m
 
             guard input > 0 || cacheRead > 0 || effectiveCw5m > 0 || cw1h > 0 || output > 0 else { return }
-            guard let tsString = row.timestamp,
-                  let ts = QuotaFormatters.parseISO8601(tsString)?.timeIntervalSince1970 else { return }
+            guard let ts else { return }
 
             let event = UsageEvent(
                 timestamp: ts,
@@ -1528,11 +1977,86 @@ public actor LocalUsageCostScanner {
                 } else {
                     byMessageID[messageID] = event
                 }
+                if var existingTiming = messageTimings[messageID] {
+                    if let tsMs {
+                        existingTiming.endMs = max(existingTiming.endMs ?? tsMs, tsMs)
+                    }
+                    messageTimings[messageID] = existingTiming
+                } else {
+                    let startsAtFirst = (row.apiBlockIndex == nil || row.apiBlockIndex == 0)
+                    let firstOutMs: Int64? = {
+                        guard startsAtFirst,
+                              let tsMs,
+                              let thinkMs = row.thinkingDurationMs, thinkMs > 0,
+                              message.content?.type == "thinking" else { return nil }
+                        return tsMs - thinkMs
+                    }()
+                    messageTimings[messageID] = ClaudeMessageTiming(
+                        firstParent: row.parentUuid,
+                        requestRef: row.requestRef,
+                        startsAtFirstBlock: startsAtFirst,
+                        firstOutputMs: firstOutMs,
+                        endMs: tsMs
+                    )
+                }
             } else {
                 anonymous.append(event)
             }
         }
-        return Array(byMessageID.values) + anonymous
+
+        // Resolve per-message latency & TTFT using parentUuid chain + api-request timestamps.
+        var results: [UsageEvent] = []
+        results.reserveCapacity(byMessageID.count + anonymous.count)
+        for (messageID, event) in byMessageID {
+            var latencyMs: Int64?
+            var firstTokenMs: Int64?
+            if let timing = messageTimings[messageID],
+               timing.startsAtFirstBlock,
+               let endMs = timing.endMs {
+                let chainStart: Int64? = {
+                    var cursor = timing.firstParent
+                    var hops = 0
+                    while let id = cursor, hops < 32 {
+                        hops += 1
+                        guard let node = chainNodes[id] else { break }
+                        if !node.isAttachment, let nodeTS = node.timestampMs {
+                            return nodeTS
+                        }
+                        cursor = node.parent
+                    }
+                    return nil
+                }()
+                let sentMs = timing.requestRef.flatMap { apiRequests[$0] }
+                let startMs: Int64? = {
+                    switch (chainStart, sentMs) {
+                    case let (c?, s?): return max(c, s)
+                    case let (c?, nil): return c
+                    case let (nil, s?): return s
+                    case (nil, nil): return nil
+                    }
+                }()
+                if let startMs, let lat = estimatedLatencyMs(startMs: startMs, endMs: endMs) {
+                    latencyMs = lat
+                    if let firstOut = timing.firstOutputMs {
+                        firstTokenMs = estimatedFirstTokenMs(startMs: startMs, firstOutputMs: firstOut, latencyMs: lat)
+                    }
+                }
+            }
+            results.append(UsageEvent(
+                timestamp: event.timestamp,
+                model: event.model,
+                uncachedInput: event.uncachedInput,
+                cachedInput: event.cachedInput,
+                cacheWrite5m: event.cacheWrite5m,
+                cacheWrite1h: event.cacheWrite1h,
+                output: event.output,
+                latencyMs: latencyMs,
+                firstTokenMs: firstTokenMs,
+                isExactTiming: false
+            ))
+        }
+        results.append(contentsOf: anonymous)
+        return results
     }
 
     /// Zero-JSONDecoder fast scalar extractor for Antigravity transcripts (10x faster across thousands of files).
@@ -1594,6 +2118,34 @@ public actor LocalUsageCostScanner {
 
         timelineCache[path] = AntigravityModelTimeline(parentID: parentID, entries: timelineEntries)
 
+        // Overlay exact millisecond TTFT & streaming duration (plus fallback model ID) from Antigravity's
+        // companion native conversation database `conversations/<sessionID>.db` when present.
+        if !byStep.isEmpty {
+            let nativeMap = readAntigravityNativeGenerations(
+                transcriptPath: path,
+                brainRoot: brainRoot,
+                neededSteps: Set(byStep.keys)
+            )
+            if !nativeMap.isEmpty {
+                for (step, native) in nativeMap {
+                    guard let existing = byStep[step] else { continue }
+                    let resolvedModel = existing.model ?? native.model
+                    byStep[step] = UsageEvent(
+                        timestamp: existing.timestamp,
+                        model: resolvedModel,
+                        uncachedInput: existing.uncachedInput,
+                        cachedInput: existing.cachedInput,
+                        cacheWrite5m: existing.cacheWrite5m,
+                        cacheWrite1h: existing.cacheWrite1h,
+                        output: existing.output,
+                        latencyMs: native.latencyMs,
+                        firstTokenMs: native.firstTokenMs,
+                        isExactTiming: native.latencyMs != nil
+                    )
+                }
+            }
+        }
+
         var events = Array(byStep.values)
         if let parentID, events.contains(where: { $0.model == nil }) {
             for idx in events.indices where events[idx].model == nil {
@@ -1612,12 +2164,255 @@ public actor LocalUsageCostScanner {
                         cachedInput: e.cachedInput,
                         cacheWrite5m: e.cacheWrite5m,
                         cacheWrite1h: e.cacheWrite1h,
-                        output: e.output
+                        output: e.output,
+                        latencyMs: e.latencyMs,
+                        firstTokenMs: e.firstTokenMs,
+                        isExactTiming: e.isExactTiming
                     )
                 }
             }
         }
         return events
+    }
+
+    private struct AntigravityNativeGeneration {
+        let model: String?
+        let latencyMs: Int64?
+        let firstTokenMs: Int64?
+    }
+
+    /// Reads exact `first_token_ms`, `streaming_ms` (`latency_ms = first_token + streaming`), and fallback model ID
+    /// from Antigravity's native SQLite database `conversations/<sessionID>.db` (zero external protobuf dependency).
+    private static func readAntigravityNativeGenerations(
+        transcriptPath: String,
+        brainRoot: String,
+        neededSteps: Set<Int>
+    ) -> [Int: AntigravityNativeGeneration] {
+        let prefix = brainRoot.hasSuffix("/") ? brainRoot : (brainRoot + "/")
+        guard transcriptPath.hasPrefix(prefix) else { return [:] }
+        let remainder = transcriptPath.dropFirst(prefix.count)
+        guard let slash = remainder.firstIndex(of: "/") else { return [:] }
+        let sessionID = String(remainder[..<slash])
+        guard !sessionID.isEmpty, !sessionID.contains("..") else { return [:] }
+
+        let agyRoot = (brainRoot as NSString).deletingLastPathComponent
+        let dbPath = agyRoot + "/conversations/" + sessionID + ".db"
+        guard FileManager.default.isReadableFile(atPath: dbPath) else { return [:] }
+
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
+              let db else {
+            if let db { sqlite3_close(db) }
+            return [:]
+        }
+        defer { sqlite3_close(db) }
+        // Never block on a live Antigravity writer.
+        sqlite3_busy_timeout(db, 0)
+
+        var stepToGen: [Int: Int64] = [:]
+        var neededGens: Set<Int64> = []
+        var stepStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT idx, metadata FROM steps WHERE step_type = 15", -1, &stepStmt, nil) == SQLITE_OK,
+           let stepStmt {
+            defer { sqlite3_finalize(stepStmt) }
+            while sqlite3_step(stepStmt) == SQLITE_ROW {
+                let stepIdx = Int(sqlite3_column_int64(stepStmt, 0))
+                guard neededSteps.contains(stepIdx),
+                      let blobPtr = sqlite3_column_blob(stepStmt, 1) else { continue }
+                let blobLen = Int(sqlite3_column_bytes(stepStmt, 1))
+                guard blobLen > 0 else { continue }
+                let bytes = UnsafeRawBufferPointer(start: blobPtr, count: blobLen)
+                if let genIdx = decodeProtobufGenerationIndex(bytes) {
+                    stepToGen[stepIdx] = genIdx
+                    neededGens.insert(genIdx)
+                }
+            }
+        }
+        guard !neededGens.isEmpty else { return [:] }
+
+        var genByIndex: [Int64: AntigravityNativeGeneration] = [:]
+        var genStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT idx, data FROM gen_metadata", -1, &genStmt, nil) == SQLITE_OK,
+           let genStmt {
+            defer { sqlite3_finalize(genStmt) }
+            while sqlite3_step(genStmt) == SQLITE_ROW {
+                let genIdx = sqlite3_column_int64(genStmt, 0)
+                guard neededGens.contains(genIdx),
+                      let blobPtr = sqlite3_column_blob(genStmt, 1) else { continue }
+                let blobLen = Int(sqlite3_column_bytes(genStmt, 1))
+                guard blobLen > 0 else { continue }
+                let bytes = UnsafeRawBufferPointer(start: blobPtr, count: blobLen)
+                if let parsed = decodeProtobufGenerationMetadata(bytes) {
+                    genByIndex[genIdx] = parsed
+                }
+            }
+        }
+
+        var result: [Int: AntigravityNativeGeneration] = [:]
+        for (stepIdx, genIdx) in stepToGen {
+            if let gen = genByIndex[genIdx] {
+                result[stepIdx] = gen
+            }
+        }
+        return result
+    }
+
+    private static func readProtobufVarint(_ buf: UnsafeRawBufferPointer, pos: inout Int) -> UInt64? {
+        var value: UInt64 = 0
+        var shift: UInt64 = 0
+        while pos < buf.count && shift < 64 {
+            let b = buf[pos]
+            pos += 1
+            value |= UInt64(b & 0x7F) << shift
+            if (b & 0x80) == 0 { return value }
+            shift += 7
+        }
+        return nil
+    }
+
+    private static func forEachProtobufField(
+        _ buf: UnsafeRawBufferPointer,
+        body: (_ fieldNumber: UInt64, _ wireType: UInt64, _ varintValue: UInt64, _ slice: UnsafeRawBufferPointer) -> Void
+    ) {
+        guard let base = buf.baseAddress else { return }
+        var pos = 0
+        while pos < buf.count {
+            guard let tag = readProtobufVarint(buf, pos: &pos) else { break }
+            let fieldNumber = tag >> 3
+            let wireType = tag & 0x07
+            guard fieldNumber > 0 else { break }
+            switch wireType {
+            case 0:
+                guard let v = readProtobufVarint(buf, pos: &pos) else { return }
+                body(fieldNumber, wireType, v, UnsafeRawBufferPointer(start: nil, count: 0))
+            case 1:
+                guard pos + 8 <= buf.count else { return }
+                let slice = UnsafeRawBufferPointer(start: base.advanced(by: pos), count: 8)
+                pos += 8
+                body(fieldNumber, wireType, 0, slice)
+            case 2:
+                guard let len64 = readProtobufVarint(buf, pos: &pos) else { return }
+                let len = Int(len64)
+                guard len >= 0, pos + len <= buf.count else { return }
+                let slice = UnsafeRawBufferPointer(start: base.advanced(by: pos), count: len)
+                pos += len
+                body(fieldNumber, wireType, 0, slice)
+            case 5:
+                guard pos + 4 <= buf.count else { return }
+                let slice = UnsafeRawBufferPointer(start: base.advanced(by: pos), count: 4)
+                pos += 4
+                body(fieldNumber, wireType, 0, slice)
+            default:
+                return
+            }
+        }
+    }
+
+    /// `StepMetadata` tag 20 (`GenerationReference`) -> tag 3 (`uint64 index`, defaults to 0 when present but omitted).
+    private static func decodeProtobufGenerationIndex(_ buf: UnsafeRawBufferPointer) -> Int64? {
+        var found: Int64?
+        forEachProtobufField(buf) { field, wire, _, slice in
+            guard field == 20, wire == 2 else { return }
+            var index: UInt64 = 0
+            forEachProtobufField(slice) { gField, gWire, gVal, _ in
+                if gField == 3, gWire == 0 { index = gVal }
+            }
+            if index <= UInt64(Int64.max) {
+                found = Int64(index)
+            }
+        }
+        return found
+    }
+
+    /// `google.protobuf.Duration` -> milliseconds (`tag 1: int64 seconds`, `tag 2: int32 nanos`).
+    private static func decodeProtobufDurationMs(_ buf: UnsafeRawBufferPointer) -> Int64? {
+        var seconds: Int64 = 0
+        var nanos: Int64 = 0
+        forEachProtobufField(buf) { field, wire, val, _ in
+            guard wire == 0 else { return }
+            if field == 1 {
+                seconds = Int64(bitPattern: val)
+            } else if field == 2 {
+                nanos = Int64(bitPattern: val)
+            }
+        }
+        let (secMs, overflow1) = seconds.multipliedReportingOverflow(by: 1_000)
+        guard !overflow1 else { return nil }
+        let (totalMs, overflow2) = secMs.addingReportingOverflow(nanos / 1_000_000)
+        guard !overflow2, totalMs >= 0 else { return nil }
+        return totalMs
+    }
+
+    /// `GenerationMetadata` tag 1 (`Response`) -> tag 11 (`first_token`), tag 12 (`streaming`), tag 21 (`model_id`), tag 19 (`model`).
+    private static func decodeProtobufGenerationMetadata(_ buf: UnsafeRawBufferPointer) -> AntigravityNativeGeneration? {
+        var firstTokenMs: Int64?
+        var streamingMs: Int64?
+        var tieredModel: String?
+        var baseModel: String?
+
+        forEachProtobufField(buf) { field, wire, _, slice in
+            guard field == 1, wire == 2 else { return }
+            forEachProtobufField(slice) { rField, rWire, _, rSlice in
+                guard rWire == 2 else { return }
+                switch rField {
+                case 11:
+                    if let ms = decodeProtobufDurationMs(rSlice) { firstTokenMs = ms }
+                case 12:
+                    if let ms = decodeProtobufDurationMs(rSlice) { streamingMs = ms }
+                case 19:
+                    if let base = rSlice.baseAddress, rSlice.count > 0 {
+                        let s = String(decoding: UnsafeBufferPointer(start: base.assumingMemoryBound(to: UInt8.self), count: rSlice.count), as: UTF8.self)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !s.isEmpty { baseModel = s }
+                    }
+                case 21:
+                    if let base = rSlice.baseAddress, rSlice.count > 0 {
+                        let s = String(decoding: UnsafeBufferPointer(start: base.assumingMemoryBound(to: UInt8.self), count: rSlice.count), as: UTF8.self)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !s.isEmpty { tieredModel = s }
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        let orchestratorAlias: String? = {
+            switch baseModel?.lowercased() {
+            case "gemini-pro-orchestrator": return "gemini-4-carbon"
+            case "gemini-pro-orchestrator-argon", "gemini-pro-orchestrator-g1-pro": return "gemini-4-argon"
+            case "gemini-pro-orchestrator-neon": return "gemini-4-neon"
+            case "gemini-flash-worker-agy": return "gemini-4-hydrogen"
+            default: return nil
+            }
+        }()
+
+        let rawChosen: String? = {
+            let candidates = [tieredModel, orchestratorAlias, baseModel]
+            for c in candidates {
+                guard let c, !c.isEmpty, c.lowercased() != "unknown" else { continue }
+                if let normalized = normalizeAntigravityModelName(c) {
+                    if orchestratorAlias != nil && (normalized.contains("orchestrator") || normalized == "gemini-flash" || normalized == "gemini-flash-worker-agy") {
+                        continue
+                    }
+                    return normalized
+                }
+            }
+            return orchestratorAlias
+        }()
+
+        var latencyMs: Int64?
+        var resolvedTTFT: Int64?
+        if let ft = firstTokenMs, let st = streamingMs {
+            let (sum, overflow) = ft.addingReportingOverflow(st)
+            if !overflow, sum > 0, sum <= maxPlausibleLatencyMs {
+                latencyMs = sum
+                resolvedTTFT = ft
+            }
+        }
+
+        guard rawChosen != nil || latencyMs != nil else { return nil }
+        return AntigravityNativeGeneration(model: rawChosen, latencyMs: latencyMs, firstTokenMs: resolvedTTFT)
     }
 
     private static func resolveParentAntigravityModel(
@@ -1956,6 +2751,9 @@ public actor LocalUsageCostScanner {
             }
         }
 
+        let overallPerf = computePerformanceStats(from: events)
+        let perModelPerf = computePerModelPerformanceStats(from: events)
+
         let labels = bucketLabels(range: range, cutoff: cutoff, now: now)
         let buckets = (0..<range.bucketCount).map {
             UsageChartBucket(
@@ -1967,7 +2765,17 @@ public actor LocalUsageCostScanner {
             )
         }
         let topModels = modelTotals
-            .map { ModelUsageShare(name: $0.key, usd: $0.value.usd, tokens: $0.value.tokens) }
+            .map { key, val -> ModelUsageShare in
+                let mp = perModelPerf[key]
+                return ModelUsageShare(
+                    name: key,
+                    usd: val.usd,
+                    tokens: val.tokens,
+                    ttftMedianMs: mp?.ttftMedianMs,
+                    tps: mp?.tps,
+                    isTimingEstimated: mp?.isEstimated ?? true
+                )
+            }
             .sorted { lhs, rhs in lhs.usd != rhs.usd ? lhs.usd > rhs.usd : lhs.tokens > rhs.tokens }
             .prefix(20)
         let resolvedStart = (range == .all ? earliestEventTimestamp : nil) ?? (cutoff > 0 ? cutoff : nil)
@@ -1985,10 +2793,105 @@ public actor LocalUsageCostScanner {
             requests: events.count,
             buckets: buckets,
             topModels: Array(topModels),
+            performance: overallPerf,
             routedUsage: routedUsage,
             periodStart: resolvedStart.map { Date(timeIntervalSince1970: $0) },
             periodEnd: Date(timeIntervalSince1970: now),
             computedAt: Date(timeIntervalSince1970: now)
+        )
+    }
+
+    private static func computePerModelPerformanceStats(from events: [UsageEvent]) -> [String: PerformanceStats] {
+        var byModel: [String: [UsageEvent]] = [:]
+        for event in events {
+            guard event.latencyMs != nil || event.firstTokenMs != nil,
+                  let model = event.model, !model.isEmpty else { continue }
+            byModel[model, default: []].append(event)
+        }
+        var out: [String: PerformanceStats] = [:]
+        out.reserveCapacity(byModel.count)
+        for (model, modelEvents) in byModel {
+            let stats = computePerformanceStats(from: modelEvents)
+            if stats.hasAnyMetric {
+                out[model] = stats
+            }
+        }
+        return out
+    }
+
+    /// Computes median TTFT, P95 TTFT, and weighted aggregate TPS (`Σ output ÷ Σ duration`)
+    /// matching CC Switch's exact eligibility thresholds and keeping exact vs estimated populations separate.
+    private static func computePerformanceStats(from events: [UsageEvent]) -> PerformanceStats {
+        var exactTTFTs: [Int64] = []
+        var exactSpeedOut: Int64 = 0
+        var exactSpeedGenMs: Int64 = 0
+        var exactSpeedCount = 0
+
+        var estTTFTs: [Int64] = []
+        var estSpeedOut: Int64 = 0
+        var estSpeedDurMs: Int64 = 0
+        var estSpeedCount = 0
+
+        for event in events {
+            if event.isExactTiming {
+                if let ft = event.firstTokenMs, ft >= 0 {
+                    exactTTFTs.append(ft)
+                    if let lat = event.latencyMs {
+                        let genMs = lat - ft
+                        if event.output >= exactSpeedMinOutputTokens,
+                           genMs >= exactSpeedMinGenerationMs,
+                           event.output * 1_000 <= speedMaxTPS * genMs {
+                            exactSpeedOut += event.output
+                            exactSpeedGenMs += genMs
+                            exactSpeedCount += 1
+                        }
+                    }
+                }
+            } else {
+                if let ft = event.firstTokenMs, ft > 0 {
+                    estTTFTs.append(ft)
+                }
+                if let lat = event.latencyMs,
+                   event.output >= estSpeedMinOutputTokens,
+                   lat >= estSpeedMinDurationMs,
+                   event.output * 1_000 <= speedMaxTPS * lat {
+                    estSpeedOut += event.output
+                    estSpeedDurMs += lat
+                    estSpeedCount += 1
+                }
+            }
+        }
+
+        let useExact = !exactTTFTs.isEmpty || exactSpeedCount > 0
+        let ttftSamples = useExact ? exactTTFTs : estTTFTs
+        let speedOut = useExact ? exactSpeedOut : estSpeedOut
+        let speedMs = useExact ? exactSpeedGenMs : estSpeedDurMs
+        let speedCount = useExact ? exactSpeedCount : estSpeedCount
+
+        let (medianMs, p95Ms): (Double?, Double?) = {
+            guard !ttftSamples.isEmpty else { return (nil, nil) }
+            let sorted = ttftSamples.sorted()
+            let n = sorted.count
+            let med: Double = n % 2 == 1
+                ? Double(sorted[n / 2])
+                : Double(sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+            let p95Idx = min(n - 1, Int((Double(n - 1) * 0.95).rounded()))
+            return (med, Double(sorted[p95Idx]))
+        }()
+
+        let tps: Double? = (speedOut > 0 && speedMs > 0)
+            ? (Double(speedOut) / (Double(speedMs) / 1_000.0))
+            : nil
+
+        return PerformanceStats(
+            ttftMedianMs: medianMs,
+            ttftP95Ms: p95Ms,
+            ttftSampleCount: ttftSamples.count,
+            tps: tps,
+            speedOutputTokens: speedOut,
+            speedDurationMs: speedMs,
+            speedSampleCount: speedCount,
+            isEstimated: !useExact
         )
     }
 

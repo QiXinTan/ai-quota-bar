@@ -1,5 +1,6 @@
 import CodexQuotaCore
 import Foundation
+import SQLite3
 
 @main
 struct CodexQuotaProbe {
@@ -31,10 +32,18 @@ struct CodexQuotaProbe {
                 async let agy = scanner.scanProvider(.antigravity, range: range, customStart: customStart, force: true, now: start)
                 let (c, cl, a) = try await (codex, claude, agy)
                 let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
+                func fmtPerf(_ p: PerformanceStats) -> String {
+                    let ttft = p.ttftMedianMs.map { QuotaFormatters.ttft($0, estimated: p.isEstimated) } ?? "—"
+                    let tps = p.tps.map { QuotaFormatters.tps($0, estimated: p.isEstimated) } ?? "—"
+                    return "ttft=\(ttft) (n=\(p.ttftSampleCount)) tps=\(tps) (n=\(p.speedSampleCount))"
+                }
                 print("[\(range.title)] elapsed=\(elapsedMs)ms")
-                print("  codex: \(c.compactDisplayText) (req=\(c.requests), models=\(c.topModels.map(\.shortName).joined(separator: ",")))")
-                print("  claude: \(cl.compactDisplayText) (req=\(cl.requests), models=\(cl.topModels.map(\.shortName).joined(separator: ",")))")
-                print("  antigravity: \(a.compactDisplayText) (req=\(a.requests), models=\(a.topModels.map(\.shortName).joined(separator: ",")))")
+                print("  codex: \(c.compactDisplayText) (req=\(c.requests), \(fmtPerf(c.performance)), models=\(c.topModels.map(\.shortName).joined(separator: ",")))")
+                print("  claude: \(cl.compactDisplayText) (req=\(cl.requests), \(fmtPerf(cl.performance)), models=\(cl.topModels.map(\.shortName).joined(separator: ",")))")
+                print("  antigravity: \(a.compactDisplayText) (req=\(a.requests), \(fmtPerf(a.performance)), models=\(a.topModels.map(\.shortName).joined(separator: ",")))")
+                if let r = a.routedUsage {
+                    print("  antigravity-routed(\(r.label)): ~\(QuotaFormatters.usd(r.usd)) (req=\(r.requests), \(fmtPerf(r.performance)))")
+                }
             }
             return
         }
@@ -327,24 +336,38 @@ struct CodexQuotaProbe {
         defer { try? FileManager.default.removeItem(at: root) }
         let fm = FileManager.default
         let now = Date()
+        let tStartCodex = now.addingTimeInterval(-100)
+        let tEndCodex = now.addingTimeInterval(-50)
+        let tsCodexStart = QuotaFormatters.formatISO8601(tStartCodex)
+        let tsCodexFirstMs = Int64(((tStartCodex.timeIntervalSince1970 + 2.0) * 1000.0).rounded())
+        let tsCodexEnd = QuotaFormatters.formatISO8601(tEndCodex)
+
+        let tStartClaude = now.addingTimeInterval(-80)
+        let tEndClaude = now.addingTimeInterval(-60)
+        let tsClaudeStart = QuotaFormatters.formatISO8601(tStartClaude)
+        let tsClaudeEnd = QuotaFormatters.formatISO8601(tEndClaude)
         let ts = QuotaFormatters.formatISO8601(now.addingTimeInterval(-60))
 
-        // Synthetic Codex session
+        // Synthetic Codex session (with turn_context -> item_completed.started_at_ms -> token_usage_record -> token_count)
         let codexDir = root.appendingPathComponent(".codex/sessions/2026/12/03", isDirectory: true)
         try fm.createDirectory(at: codexDir, withIntermediateDirectories: true)
         let codexJSONL = """
-        {"timestamp":"\(ts)","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}
-        {"timestamp":"\(ts)","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10000},"last_token_usage":{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10000}}}}
-        {"timestamp":"\(ts)","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10000},"last_token_usage":{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10000}}}}
+        {"timestamp":"\(tsCodexStart)","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}
+        {"timestamp":"\(tsCodexEnd)","type":"response_item","payload":{"type":"reasoning"}}
+        {"timestamp":"\(tsCodexEnd)","type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning"},"started_at_ms":\(tsCodexFirstMs)}}
+        {"timestamp":"\(tsCodexEnd)","type":"token_usage_record","payload":{"usage":{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10000}}}
+        {"timestamp":"\(tsCodexEnd)","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10000},"last_token_usage":{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10000}}}}
+        {"timestamp":"\(tsCodexEnd)","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10000},"last_token_usage":{"input_tokens":100000,"cached_input_tokens":50000,"output_tokens":10000}}}}
         """
         try codexJSONL.write(to: codexDir.appendingPathComponent("rollout.jsonl"), atomically: true, encoding: .utf8)
 
-        // Synthetic Claude session (with streaming duplicate message.id)
+        // Synthetic Claude session (with api-request + thinkingDurationMs + streaming duplicate message.id)
         let claudeDir = root.appendingPathComponent(".claude/projects/demo", isDirectory: true)
         try fm.createDirectory(at: claudeDir, withIntermediateDirectories: true)
         let claudeJSONL = """
-        {"timestamp":"\(ts)","message":{"id":"msg_1","model":"claude-opus-5-5","usage":{"input_tokens":10000,"cache_read_input_tokens":100000,"cache_creation_input_tokens":0,"output_tokens":100}}}
-        {"timestamp":"\(ts)","message":{"id":"msg_1","model":"claude-opus-5-5","usage":{"input_tokens":10000,"cache_read_input_tokens":100000,"cache_creation_input_tokens":0,"output_tokens":2000}}}
+        {"type":"api-request","id":"req_1","timestamp":"\(tsClaudeStart)"}
+        {"type":"assistant","uuid":"u_1","requestRef":"req_1","apiBlockIndex":0,"thinkingDurationMs":18000,"timestamp":"\(tsClaudeEnd)","message":{"id":"msg_1","model":"claude-opus-5-5","content":[{"type":"thinking"}],"usage":{"input_tokens":10000,"cache_read_input_tokens":100000,"cache_creation_input_tokens":0,"output_tokens":100}}}
+        {"type":"assistant","uuid":"u_2","requestRef":"req_1","apiBlockIndex":1,"timestamp":"\(tsClaudeEnd)","message":{"id":"msg_1","model":"claude-opus-5-5","content":[{"type":"text"}],"usage":{"input_tokens":10000,"cache_read_input_tokens":100000,"cache_creation_input_tokens":0,"output_tokens":2000}}}
         """
         try claudeJSONL.write(to: claudeDir.appendingPathComponent("session.jsonl"), atomically: true, encoding: .utf8)
 
@@ -358,7 +381,7 @@ struct CodexQuotaProbe {
         """
         try agyJSONL.write(to: agyDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
 
-        // Synthetic AGY IDE parent transcript (<USER_SETTINGS_CHANGE> without "model" field on PLANNER_RESPONSE, plus fake "model" inside thinking)
+        // Synthetic AGY IDE parent transcript + companion native SQLite DB with exact protobuf TTFT (2.5s) & streaming (4.0s)
         let parentID = "11111111-2222-3333-4444-555555555555"
         let agyIdeParentDir = root.appendingPathComponent(".gemini/antigravity/brain/\(parentID)/.system_generated/logs", isDirectory: true)
         try fm.createDirectory(at: agyIdeParentDir, withIntermediateDirectories: true)
@@ -367,6 +390,18 @@ struct CodexQuotaProbe {
         {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"\(ts)","input_tokens":100000,"cache_read_tokens":100000,"output_tokens":10000,"thinking":"checking \\"model\\":\\"fake-unpriced\\" in prose"}
         """
         try agyParentJSONL.write(to: agyIdeParentDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        let agyConvDir = root.appendingPathComponent(".gemini/antigravity/conversations", isDirectory: true)
+        try fm.createDirectory(at: agyConvDir, withIntermediateDirectories: true)
+        try writeSyntheticAGYNativeDB(
+            at: agyConvDir.appendingPathComponent("\(parentID).db").path,
+            stepIndex: 1,
+            genIndex: 0,
+            firstTokenSec: 2,
+            firstTokenNanos: 500_000_000,
+            streamingSec: 4,
+            streamingNanos: 0
+        )
 
         // Synthetic AGY IDE subagent transcript (inherits parent model via sender=<parentID>)
         let agySubDir = root.appendingPathComponent(".gemini/antigravity/brain/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/.system_generated/logs", isDirectory: true)
@@ -381,11 +416,22 @@ struct CodexQuotaProbe {
         let result = try await scanner.scanIfNeeded(force: true, now: now)
         precondition(result.codex.requests == 1)
         precondition(abs(result.codex.usd - 0.205) < 0.0001)
+        precondition(result.codex.performance.isEstimated)
+        precondition(abs((result.codex.performance.ttftMedianMs ?? 0) - 2000) < 10)
+        precondition(abs((result.codex.performance.tps ?? 0) - 200.0) < 0.5)
+
         precondition(result.claude.requests == 1)
         precondition(abs(result.claude.usd - 0.12) < 0.0001)
+        precondition(result.claude.performance.isEstimated)
+        precondition(abs((result.claude.performance.ttftMedianMs ?? 0) - 2000) < 10)
+        precondition(abs((result.claude.performance.tps ?? 0) - 100.0) < 0.5)
+
         precondition(result.antigravity.requests == 3)
         precondition(result.antigravity.unpricedTokens == 0)
         precondition(abs(result.antigravity.usd - 0.5325) < 0.0001)
+        precondition(!result.antigravity.performance.isEstimated)
+        precondition(abs((result.antigravity.performance.ttftMedianMs ?? 0) - 2500) < 1)
+        precondition(abs((result.antigravity.performance.tps ?? 0) - 2500.0) < 0.5)
         precondition(result.antigravity.topModels.allSatisfy { !$0.name.contains("opus") && !$0.name.contains("claude") })
         guard let agyRouted = result.antigravity.routedUsage else {
             preconditionFailure("Expected separate AGY routedUsage for Opus")
@@ -406,5 +452,67 @@ struct CodexQuotaProbe {
         precondition(cycleRes.requests == 1 && cycleRes.buckets.count == UsageTimeRange.currentCycle.bucketCount)
         let allRes = try await scanner.scanProvider(.codex, range: .all, force: true, now: now)
         precondition(allRes.requests == 1 && allRes.buckets.count == UsageTimeRange.all.bucketCount && allRes.periodStart != nil)
+    }
+
+    private static func writeSyntheticAGYNativeDB(
+        at path: String,
+        stepIndex: Int64,
+        genIndex: Int64,
+        firstTokenSec: UInt64,
+        firstTokenNanos: UInt64,
+        streamingSec: UInt64,
+        streamingNanos: UInt64
+    ) throws {
+        func varint(_ value: UInt64) -> [UInt8] {
+            var v = value
+            var out: [UInt8] = []
+            repeat {
+                var byte = UInt8(v & 0x7F)
+                v >>= 7
+                if v != 0 { byte |= 0x80 }
+                out.append(byte)
+            } while v != 0
+            return out
+        }
+        func lenField(_ tag: UInt64, _ payload: [UInt8]) -> [UInt8] {
+            varint((tag << 3) | 2) + varint(UInt64(payload.count)) + payload
+        }
+        func duration(_ sec: UInt64, _ nanos: UInt64) -> [UInt8] {
+            var out: [UInt8] = []
+            if sec != 0 { out += varint((1 << 3) | 0) + varint(sec) }
+            if nanos != 0 { out += varint((2 << 3) | 0) + varint(nanos) }
+            return out
+        }
+
+        var genRef: [UInt8] = []
+        if genIndex != 0 { genRef += varint((3 << 3) | 0) + varint(UInt64(genIndex)) }
+        let stepMeta = lenField(20, genRef)
+
+        let respPayload = lenField(11, duration(firstTokenSec, firstTokenNanos))
+            + lenField(12, duration(streamingSec, streamingNanos))
+        let genMeta = lenField(1, respPayload)
+
+        var db: OpaquePointer?
+        precondition(sqlite3_open(path, &db) == SQLITE_OK && db != nil)
+        defer { sqlite3_close(db) }
+        precondition(sqlite3_exec(db, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);", nil, nil, nil) == SQLITE_OK)
+
+        var stmt1: OpaquePointer?
+        precondition(sqlite3_prepare_v2(db, "INSERT INTO steps (idx, step_type, metadata) VALUES (?, 15, ?)", -1, &stmt1, nil) == SQLITE_OK)
+        defer { sqlite3_finalize(stmt1) }
+        sqlite3_bind_int64(stmt1, 1, stepIndex)
+        stepMeta.withUnsafeBytes { ptr in
+            sqlite3_bind_blob(stmt1, 2, ptr.baseAddress, Int32(ptr.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        precondition(sqlite3_step(stmt1) == SQLITE_DONE)
+
+        var stmt2: OpaquePointer?
+        precondition(sqlite3_prepare_v2(db, "INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", -1, &stmt2, nil) == SQLITE_OK)
+        defer { sqlite3_finalize(stmt2) }
+        sqlite3_bind_int64(stmt2, 1, genIndex)
+        genMeta.withUnsafeBytes { ptr in
+            sqlite3_bind_blob(stmt2, 2, ptr.baseAddress, Int32(ptr.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        precondition(sqlite3_step(stmt2) == SQLITE_DONE)
     }
 }

@@ -214,4 +214,19 @@ public enum QuotaFormatters {
         if seconds < 86_400 { return "\(seconds / 3_600)小时前" }
         return shortDate(date)
     }
+
+    /// Formats Time to First Token (ms) as `1.7s` (exact) or `≈1.7s` (session-log estimate), matching CC Switch.
+    public static func ttft(_ ms: Double, estimated: Bool = false) -> String {
+        guard ms.isFinite, ms >= 0 else { return "—" }
+        let formatted = String(format: "%.1fs", ms / 1000.0)
+        return estimated ? "≈\(formatted)" : formatted
+    }
+
+    /// Formats output throughput (tok/s) as `64 tok/s` / `≈112 tok/s` (≥1 rounded integer, <1 one decimal).
+    public static func tps(_ value: Double, estimated: Bool = false, compactUnit: Bool = false) -> String {
+        guard value.isFinite, value > 0 else { return "—" }
+        let num = value >= 1.0 ? "\(Int(value.rounded()))" : String(format: "%.1f", value)
+        let unit = compactUnit ? "tps" : "tok/s"
+        return estimated ? "≈\(num) \(unit)" : "\(num) \(unit)"
+    }
 }

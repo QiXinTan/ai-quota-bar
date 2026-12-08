@@ -626,6 +626,26 @@ struct PopoverRootView: View {
         }
     }
 
+    private static func performanceTooltip(_ perf: PerformanceStats) -> String {
+        var parts: [String] = []
+        if let med = perf.ttftMedianMs {
+            var line = "首字时间中位数：\(QuotaFormatters.ttft(med, estimated: perf.isEstimated))"
+            if let p95 = perf.ttftP95Ms, perf.ttftSampleCount >= 5 {
+                line += "（P95 \(QuotaFormatters.ttft(p95, estimated: perf.isEstimated))，\(perf.ttftSampleCount) 次样本）"
+            } else if perf.ttftSampleCount > 0 {
+                line += "（\(perf.ttftSampleCount) 次样本）"
+            }
+            parts.append(line)
+        }
+        if let tps = perf.tps {
+            parts.append("加权生成速度：\(QuotaFormatters.tps(tps, estimated: perf.isEstimated))（\(perf.speedSampleCount) 次有效请求）")
+        }
+        parts.append(perf.isEstimated
+            ? "口径：基于本机对话日志时间戳推算（与 CC Switch 会话日志估算同口径，带 ≈）"
+            : "口径：读取 Antigravity 原生数据库精确首字与流式生成耗时（扣除首字等待）")
+        return parts.joined(separator: "\n")
+    }
+
     private func emptyQuotaBanner(text: String, actionTitle: String, action: @escaping () -> Void) -> some View {
         HStack(spacing: 8) {
             Text(text)
@@ -784,6 +804,52 @@ struct PopoverRootView: View {
                     )
                 }
 
+                // TTFT (Time to First Token) & TPS (Output Tokens/s) Performance Strip
+                if summary.performance.hasAnyMetric {
+                    HStack(spacing: 8) {
+                        if let ttftMs = summary.performance.ttftMedianMs {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "timer")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(activeProvider.accent.opacity(0.85))
+                                Text("首字")
+                                    .foregroundStyle(.secondary)
+                                Text(QuotaFormatters.ttft(ttftMs, estimated: summary.performance.isEstimated))
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(.primary.opacity(0.9))
+                            }
+                        }
+                        if summary.performance.ttftMedianMs != nil && summary.performance.tps != nil {
+                            Text("·")
+                                .foregroundStyle(.quaternary)
+                        }
+                        if let tps = summary.performance.tps {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "bolt.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(activeProvider.accentSecondary.opacity(0.9))
+                                Text("速度")
+                                    .foregroundStyle(.secondary)
+                                Text(QuotaFormatters.tps(tps, estimated: summary.performance.isEstimated))
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(.primary.opacity(0.9))
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Text(summary.performance.isEstimated ? "日志估算" : "原生精确")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.primary.opacity(0.04))
+                    )
+                    .help(Self.performanceTooltip(summary.performance))
+                }
+
                 // Top Models Strip
                 if !summary.topModels.isEmpty {
                     HStack(spacing: 6) {
@@ -850,10 +916,18 @@ struct PopoverRootView: View {
 
                         if showingRoutedUsageDetails {
                             HStack(spacing: 6) {
-                                Text("不计入 AGY 主用量与剩余额度")
+                                Text("不计入主用量")
                                     .foregroundStyle(.tertiary)
                                 if let cacheRate = routed.cacheHitRate, routed.totalTokens > 0 {
                                     Text("· 缓存 \(Int((cacheRate * 100).rounded()))%")
+                                        .foregroundStyle(.secondary)
+                                }
+                                if let ttftMs = routed.performance.ttftMedianMs {
+                                    Text("· 首字 \(QuotaFormatters.ttft(ttftMs, estimated: routed.performance.isEstimated))")
+                                        .foregroundStyle(.secondary)
+                                }
+                                if let tps = routed.performance.tps {
+                                    Text("· \(QuotaFormatters.tps(tps, estimated: routed.performance.isEstimated, compactUnit: true))")
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer(minLength: 0)

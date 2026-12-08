@@ -54,6 +54,9 @@
   - **一周**（最近 7 天，按日分桶）
   - **一月**（最近 30 天，2 日分桶）
   - **全部**（自首次使用记录起的全量历史统计）
+- **首字时间（TTFT）与生成速度（TPS）统计（免代理纯本机）**：参考开源项目 [CC Switch](https://github.com/farion1231/cc-switch) 的统计口径，无需搭建本地中转代理即可直接在弹窗与网页看板中查看各平台及单模型的 **首字中位数（TTFT / P95）** 与 **加权输出速度（tok/s）**：
+  - **Antigravity (AGY)**：直接只读解析伴生原生库 `conversations/<id>.db` 的精确首字耗时与流式生成时长（扣除首字等待），展示精确值；
+  - **Codex / Claude**：基于本机对话日志时间戳与思考块耗时（`item_completed.started_at_ms` / `api-request` / `thinkingDurationMs`）按同口径推算，带 `≈` 区分估算值。
 - **周期预算校准 & 自定义起算时间**：点击 5h / 周胶囊可自定义每个配额周期的 `已用金额`、`上限金额` 与 `本周期起算时间`（仅对当前周期生效，下次官方重置自动恢复），结合官方剩余百分比自动反推周期总额上限。
 - **内置提醒小闹钟**：点击面板左下角提醒胶囊可自由新建、编辑与管理多个闹钟——底栏直接显示事项名称与倒计时，自定义任意 **提醒事项**（支持快捷标签如续费订阅、喝水休息、检查账单、下班打卡）与 **提醒时间**（任意日期时间或 `+15分 / +1小时 / 明天9点 / 3天后 / 30天后` 快捷预设），支持 **仅一次 / 每天 / 前3天每日** 三种提醒方式，单次精确定时唤醒，零后台轮询功耗。
 - **极简菜单栏微图标**：自绘双层进度微条（上条 5h、下条每周）+ 等宽纯数字余量，低余量自动橙/红预警，支持「图标+数字 / 仅图标 / 仅数字」三种样式。
@@ -65,8 +68,8 @@
 ### 方式一：直接下载安装包（推荐）
 
 前往 [Releases](https://github.com/QiXinTan/ai-quota-bar/releases) 下载最新版安装包（无需 Xcode，**Apple Silicon `arm64` + Intel `x86_64` Universal Binary**，兼容 **macOS 13 Ventura / 14 Sonoma / 15 Sequoia 及以上系统**）：
-- **DMG 安装包**：`ai-quota-bar-v2.5.0-macOS.dmg` —— 双击打开，将 **ai额度计.app** 拖入 `Applications` 即可。
-- **ZIP 压缩包**：`ai-quota-bar-v2.5.0-macOS.zip` —— 解压后拖入 `/Applications` 或 `~/Applications`。
+- **DMG 安装包**：`ai-quota-bar-v2.6.0-macOS.dmg` —— 双击打开，将 **ai额度计.app** 拖入 `Applications` 即可。
+- **ZIP 压缩包**：`ai-quota-bar-v2.6.0-macOS.zip` —— 解压后拖入 `/Applications` 或 `~/Applications`。
 
 > **首次打开提示**：由于开源个人分发包未购买 Apple Developer 签名，若 macOS 提示“无法验证开发者”，请在 **系统设置 → 隐私与安全性** 中点击 **仍要打开**，或执行：
 > ```zsh
@@ -138,6 +141,7 @@ swift run CodexQuotaProbe --local-costs --all-ranges
 - **完全允许个人免费使用、学习研究、二次修改、自行编译与内部分发**（也允许其他合法用途），仅需在分发的源码或副本中保留原版权及许可声明。
 
 界面设计与本地解析实现参考并致谢以下开源项目与组件（各自许可证均随安装包一同附带）：
+- [CC Switch](https://github.com/farion1231/cc-switch)（MIT License，会话日志 TTFT / TPS 统计口径与 AGY 原生库计时解析参考）
 - [CodexBar](https://github.com/steipete/CodexBar)
 - [ClaudeBar](https://github.com/tddworks/ClaudeBar)
 - [Codenotch](https://github.com/vinzdg/codenotch/tree/v1.27.0)（MIT License）

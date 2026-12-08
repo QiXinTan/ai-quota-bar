@@ -665,13 +665,25 @@ final class LocalDashboardServer {
         )
     }
 
+    private func makePerformancePayload(_ perf: PerformanceStats) -> PerformancePayload? {
+        guard perf.hasAnyMetric else { return nil }
+        return PerformancePayload(
+            ttftMedianMs: perf.ttftMedianMs,
+            ttftP95Ms: perf.ttftP95Ms,
+            ttftSamples: perf.ttftSampleCount,
+            tps: perf.tps,
+            speedSamples: perf.speedSampleCount,
+            isEstimated: perf.isEstimated
+        )
+    }
+
     private func makeUsagePayload(_ summary: ProviderCostSummary?, isCustomStart: Bool) -> UsagePayload {
         guard let summary else {
             return UsagePayload(
                 usd: 0, totalTokens: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0,
                 pricedTokens: 0, unpricedTokens: 0, requests: 0, cacheHitRate: nil,
                 periodStart: nil, periodEnd: nil, isCustomStart: isCustomStart,
-                buckets: [], models: [], routedUsage: nil
+                buckets: [], models: [], performance: nil, routedUsage: nil
             )
         }
         let routedPayload = summary.routedUsage.map { routed in
@@ -690,8 +702,17 @@ final class LocalDashboardServer {
                     BucketPayload(label: $0.label, rangeLabel: $0.rangeLabel, usd: $0.usd, tokens: $0.tokens, requests: $0.requests)
                 },
                 models: routed.topModels.map {
-                    ModelPayload(name: $0.name, shortName: $0.shortName, usd: $0.usd, tokens: $0.tokens)
-                }
+                    ModelPayload(
+                        name: $0.name,
+                        shortName: $0.shortName,
+                        usd: $0.usd,
+                        tokens: $0.tokens,
+                        ttftMedianMs: $0.ttftMedianMs,
+                        tps: $0.tps,
+                        isTimingEstimated: $0.isTimingEstimated
+                    )
+                },
+                performance: makePerformancePayload(routed.performance)
             )
         }
         return UsagePayload(
@@ -711,8 +732,17 @@ final class LocalDashboardServer {
                 BucketPayload(label: $0.label, rangeLabel: $0.rangeLabel, usd: $0.usd, tokens: $0.tokens, requests: $0.requests)
             },
             models: summary.topModels.map {
-                ModelPayload(name: $0.name, shortName: $0.shortName, usd: $0.usd, tokens: $0.tokens)
+                ModelPayload(
+                    name: $0.name,
+                    shortName: $0.shortName,
+                    usd: $0.usd,
+                    tokens: $0.tokens,
+                    ttftMedianMs: $0.ttftMedianMs,
+                    tps: $0.tps,
+                    isTimingEstimated: $0.isTimingEstimated
+                )
             },
+            performance: makePerformancePayload(summary.performance),
             routedUsage: routedPayload
         )
     }
@@ -848,6 +878,15 @@ final class LocalDashboardServer {
         let weeklyMaxUSD: Double?
     }
 
+    private struct PerformancePayload: Encodable {
+        let ttftMedianMs: Double?
+        let ttftP95Ms: Double?
+        let ttftSamples: Int
+        let tps: Double?
+        let speedSamples: Int
+        let isEstimated: Bool
+    }
+
     private struct UsagePayload: Encodable {
         let usd: Double
         let totalTokens: Int64
@@ -863,6 +902,7 @@ final class LocalDashboardServer {
         let isCustomStart: Bool
         let buckets: [BucketPayload]
         let models: [ModelPayload]
+        let performance: PerformancePayload?
         let routedUsage: RoutedUsagePayload?
     }
 
@@ -879,6 +919,7 @@ final class LocalDashboardServer {
         let cacheHitRate: Double?
         let buckets: [BucketPayload]
         let models: [ModelPayload]
+        let performance: PerformancePayload?
     }
 
     private struct BucketPayload: Encodable {
@@ -894,6 +935,9 @@ final class LocalDashboardServer {
         let shortName: String
         let usd: Double
         let tokens: Int64
+        let ttftMedianMs: Double?
+        let tps: Double?
+        let isTimingEstimated: Bool
     }
 
     private struct AlarmPayload: Encodable {

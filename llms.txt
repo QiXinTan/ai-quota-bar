@@ -4,10 +4,11 @@
 
 ## Summary
 - **Category**: macOS Developer Utility / AI Coding Usage & Cost Monitor
-- **Version**: 2.5.0 (Frontend-redesigned & performance-optimized SwiftUI/AppKit edition)
+- **Version**: 2.6.0 (Frontend-redesigned & performance-optimized SwiftUI/AppKit edition)
 - **Supported Providers**: Codex, Claude, Antigravity (Gemini CLI & Desktop), plus extensible custom AI harnesses
 - **Key Features**:
   - 5-hour & weekly remaining quota tracking with reset countdowns
+  - Zero-proxy TTFT (median & P95) and weighted TPS (tok/s) performance telemetry inspired by CC Switch (exact from Antigravity native SQLite DB; estimated from Codex & Claude session logs)
   - Native Gemini vs routed Claude/GPT (Opus) separation inside Antigravity: menu bar, widget, and headline totals stay strictly native Gemini while Claude/GPT dual rings (with paused 5h state & inline cycle USD) and Opus usage are tracked and displayed separately
   - Built-in local frosted-glass multi-AI web dashboard (`127.0.0.1` on-demand, zero background daemon) with Overview, Codex, Claude, AGY, and visual External AI / Harness hub
   - 2x2 macOS Batteries-style frosted-glass Desktop Ring Widget (opt-in) with customizable 4-slot layout

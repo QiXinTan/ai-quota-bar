@@ -502,7 +502,7 @@ enum LocalDashboardHTML {
   }
   .model-bar-fill { height: 100%; border-radius: 999px; }
   .model-usd { font-size: 13px; font-weight: 700; text-align: right; min-width: 68px; }
-  .model-tok { font-size: 11.5px; color: var(--text-tertiary); text-align: right; min-width: 66px; }
+  .model-tok { font-size: 11.5px; color: var(--text-tertiary); text-align: right; min-width: 66px; white-space: nowrap; }
 
   /* Token Composition */
   .comp-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
@@ -745,6 +745,26 @@ enum LocalDashboardHTML {
     return Math.round(v) + '%';
   }
 
+  function fmtTTFT(ms, estimated) {
+    if (ms == null || !isFinite(ms) || ms < 0) return '—';
+    const text = (ms / 1000).toFixed(1) + 's';
+    return estimated ? '≈' + text : text;
+  }
+
+  function fmtTPS(tps, estimated, compact) {
+    if (tps == null || !isFinite(tps) || tps <= 0) return '—';
+    const num = tps >= 1 ? String(Math.round(tps)) : tps.toFixed(1);
+    const unit = compact ? 'tps' : 'tok/s';
+    return (estimated ? '≈' : '') + num + ' ' + unit;
+  }
+
+  function fmtModelSpeedTag(m) {
+    const parts = [];
+    if (m.ttftMedianMs != null) parts.push('首字 ' + fmtTTFT(m.ttftMedianMs, m.isTimingEstimated));
+    if (m.tps != null) parts.push(fmtTPS(m.tps, m.isTimingEstimated, true));
+    return parts.join(' · ');
+  }
+
   function fmtCountdown(iso) {
     if (!iso) return '—';
     const diff = (new Date(iso).getTime() - Date.now()) / 1000;
@@ -952,7 +972,16 @@ enum LocalDashboardHTML {
     const allModels = [];
     for (const p of providers) {
       for (const m of (p.usage?.models || [])) {
-        allModels.push({ provider: p.shortTitle, color: p.accent, name: m.shortName || m.name, usd: m.usd, tokens: m.tokens });
+        allModels.push({
+          provider: p.shortTitle,
+          color: p.accent,
+          name: m.shortName || m.name,
+          usd: m.usd,
+          tokens: m.tokens,
+          ttftMedianMs: m.ttftMedianMs,
+          tps: m.tps,
+          isTimingEstimated: m.isTimingEstimated,
+        });
       }
     }
     allModels.sort((a, b) => (b.usd !== a.usd ? b.usd - a.usd : b.tokens - a.tokens));
@@ -1030,6 +1059,7 @@ enum LocalDashboardHTML {
                 ${topModels.map(m => {
                   const pct = totalUSD > 0 ? Math.round((m.usd / totalUSD) * 100) : 0;
                   const barW = Math.max(4, (m.usd / maxModelUSD) * 100);
+                  const spdTag = fmtModelSpeedTag(m);
                   return `
                     <div class="model-row">
                       <div class="model-name-wrap">
@@ -1038,7 +1068,7 @@ enum LocalDashboardHTML {
                       </div>
                       <div class="model-bar-track"><div class="model-bar-fill" style="width:${barW.toFixed(1)}%;background:${m.color}"></div></div>
                       <div class="model-usd mono">${fmtUSD(m.usd)}</div>
-                      <div class="model-tok mono">${fmtTokens(m.tokens)} · ${pct}%</div>
+                      <div class="model-tok mono">${fmtTokens(m.tokens)} · ${pct}%${spdTag ? ` · ${esc(spdTag)}` : ''}</div>
                     </div>`;
                 }).join('')}
               </div>`}
@@ -1108,6 +1138,16 @@ enum LocalDashboardHTML {
             </div>
           </div>
         </div>
+
+        ${p.usage?.performance && (p.usage.performance.ttftMedianMs != null || p.usage.performance.tps != null) ? `
+          <div style="margin-top:10px;padding:6px 10px;border-radius:9px;background:rgba(255,255,255,0.03);border:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;" class="mono">
+            <span style="color:var(--text-secondary);">
+              ${p.usage.performance.ttftMedianMs != null ? `首字 <strong style="color:var(--text-primary)">${fmtTTFT(p.usage.performance.ttftMedianMs, p.usage.performance.isEstimated)}</strong>` : ''}
+              ${p.usage.performance.ttftMedianMs != null && p.usage.performance.tps != null ? ' · ' : ''}
+              ${p.usage.performance.tps != null ? `速度 <strong style="color:${p.accent}">${fmtTPS(p.usage.performance.tps, p.usage.performance.isEstimated, false)}</strong>` : ''}
+            </span>
+            <span style="font-size:10px;color:var(--text-tertiary);">${p.usage.performance.isEstimated ? '日志估算' : '原生精确'}</span>
+          </div>` : ''}
 
         <div class="provider-foot">
           <span class="mono" style="color:var(--text-tertiary);font-size:11px;">${esc(startNote)}</span>
@@ -1437,7 +1477,27 @@ enum LocalDashboardHTML {
             </div>
           </div>
 
-          <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border);display:flex;justify-content:space-between;font-size:12px;color:var(--text-secondary);" class="mono">
+          ${u.performance && (u.performance.ttftMedianMs != null || u.performance.tps != null) ? `
+            <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+                <span style="font-size:11.5px;font-weight:700;color:var(--text-secondary);">响应性能 · 首字时间 & TPS</span>
+                <span class="pill" style="font-size:10px;">${u.performance.isEstimated ? '会话日志估算（≈）' : '原生库精确计时'}</span>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+                <div class="comp-tile">
+                  <div class="k">首字时间（TTFT 中位数）</div>
+                  <div class="v mono" style="color:${p.accent}">${fmtTTFT(u.performance.ttftMedianMs, u.performance.isEstimated)}</div>
+                  <div class="p mono">${u.performance.ttftSamples > 0 ? (u.performance.ttftP95Ms != null && u.performance.ttftSamples >= 5 ? `P95 ${fmtTTFT(u.performance.ttftP95Ms, u.performance.isEstimated)} · ${fmtInt(u.performance.ttftSamples)} 样本` : `${fmtInt(u.performance.ttftSamples)} 样本`) : '暂无首字样本'}</div>
+                </div>
+                <div class="comp-tile">
+                  <div class="k">生成速度（加权 TPS）</div>
+                  <div class="v mono" style="color:${p.accentSecondary}">${fmtTPS(u.performance.tps, u.performance.isEstimated, false)}</div>
+                  <div class="p mono">${u.performance.speedSamples > 0 ? `${fmtInt(u.performance.speedSamples)} 次有效请求` : '输出未达统计门槛'}</div>
+                </div>
+              </div>
+            </div>` : ''}
+
+          <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);display:flex;justify-content:space-between;font-size:12px;color:var(--text-secondary);" class="mono">
             <span>已标价 Token：<strong>${fmtTokens(u.pricedTokens || 0)}</strong></span>
             <span>未标价：<strong>${fmtTokens(u.unpricedTokens || 0)}</strong></span>
           </div>
@@ -1456,6 +1516,7 @@ enum LocalDashboardHTML {
               ${models.map(m => {
                 const share = (u.usd || 0) > 0 ? Math.round((m.usd / u.usd) * 100) : 0;
                 const barW = Math.max(4, (m.usd / maxModelUSD) * 100);
+                const spdTag = fmtModelSpeedTag(m);
                 return `
                   <div class="model-row">
                     <div class="model-name-wrap">
@@ -1464,7 +1525,7 @@ enum LocalDashboardHTML {
                     </div>
                     <div class="model-bar-track"><div class="model-bar-fill" style="width:${barW.toFixed(1)}%;background:linear-gradient(90deg,${p.accent},${p.accentSecondary})"></div></div>
                     <div class="model-usd mono">${fmtUSD(m.usd)}</div>
-                    <div class="model-tok mono">${fmtTokens(m.tokens)} · ${share}%</div>
+                    <div class="model-tok mono">${fmtTokens(m.tokens)} · ${share}%${spdTag ? ` <span style="color:var(--text-tertiary);">· ${esc(spdTag)}</span>` : ''}</div>
                   </div>`;
               }).join('')}
             </div>`}
@@ -1539,7 +1600,7 @@ enum LocalDashboardHTML {
               </div>
               <div class="hero-stats mono" id="pRoutedHeroStats">
                 <div>Token <strong>${fmtTokens(r.totalTokens || 0)}</strong></div>
-                <div>${fmtInt(r.requests || 0)} 次${r.cacheHitRate != null ? ` · 缓存 ${Math.round(r.cacheHitRate * 100)}%` : ''}</div>
+                <div>${fmtInt(r.requests || 0)} 次${r.cacheHitRate != null ? ` · 缓存 ${Math.round(r.cacheHitRate * 100)}%` : ''}${r.performance && (r.performance.ttftMedianMs != null || r.performance.tps != null) ? `${r.performance.ttftMedianMs != null ? ` · 首字 ${fmtTTFT(r.performance.ttftMedianMs, r.performance.isEstimated)}` : ''}${r.performance.tps != null ? ` · ${fmtTPS(r.performance.tps, r.performance.isEstimated, true)}` : ''}` : ''}</div>
               </div>
             </div>
 
@@ -1570,6 +1631,7 @@ enum LocalDashboardHTML {
                 ${rModels.map(m => {
                   const share = (r.usd || 0) > 0 ? Math.round((m.usd / r.usd) * 100) : 0;
                   const barW = Math.max(4, (m.usd / rMaxModelUSD) * 100);
+                  const spdTag = fmtModelSpeedTag(m);
                   return `
                     <div class="model-row">
                       <div class="model-name-wrap">
@@ -1578,7 +1640,7 @@ enum LocalDashboardHTML {
                       </div>
                       <div class="model-bar-track"><div class="model-bar-fill" style="width:${barW.toFixed(1)}%;background:linear-gradient(90deg,${rAccent},${rAccent2})"></div></div>
                       <div class="model-usd mono">${fmtUSD(m.usd)}</div>
-                      <div class="model-tok mono">${fmtTokens(m.tokens)} · ${share}%</div>
+                      <div class="model-tok mono">${fmtTokens(m.tokens)} · ${share}%${spdTag ? ` <span style="color:var(--text-tertiary);">· ${esc(spdTag)}</span>` : ''}</div>
                     </div>`;
                 }).join('')}
               </div>
