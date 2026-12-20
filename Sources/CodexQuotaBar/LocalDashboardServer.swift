@@ -269,7 +269,8 @@ final class LocalDashboardServer {
         }
 
         if req.method == "GET" && req.path == "/api/health" {
-            let payload = #"{"service":"ai-quota-bar","version":"2.4.0","ok":true}"#
+            let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "2.7.0"
+            let payload = #"{"service":"ai-quota-bar","version":"\#(version)","ok":true}"#
             return .json(Data(payload.utf8))
         }
 
@@ -277,7 +278,18 @@ final class LocalDashboardServer {
             let rangeParam = req.queryItems["range"] ?? "currentCycle"
             let force = req.queryItems["force"] == "1" || req.queryItems["force"] == "true"
             let range = parseRange(rangeParam)
-            return await buildOverviewResponse(range: range, force: force)
+            let scope = req.queryItems["scope"].flatMap(UsageCostScope.init(rawValue:))
+            let accountOverrides: [UsageProvider: String] = [
+                .codex: req.queryItems["codexAccount"],
+                .claude: req.queryItems["claudeAccount"],
+                .agy: req.queryItems["agyAccount"],
+            ].compactMapValues { ($0?.isEmpty == false) ? $0 : nil }
+            return await buildOverviewResponse(
+                range: range,
+                force: force,
+                scopeOverride: scope,
+                accountOverrides: accountOverrides
+            )
         }
 
         if req.method == "POST" && req.path == "/api/refresh" {
@@ -329,65 +341,89 @@ final class LocalDashboardServer {
 
     // MARK: - Overview Payload Builder
 
-    private func buildOverviewResponse(range: UsageTimeRange, force: Bool) async -> HTTPResponse {
+    private func buildOverviewResponse(
+        range: UsageTimeRange,
+        force: Bool,
+        scopeOverride: UsageCostScope? = nil,
+        accountOverrides: [UsageProvider: String] = [:]
+    ) async -> HTTPResponse {
         guard let store else {
             return .error("Store unavailable", status: "503 Service Unavailable")
         }
+        store.syncLiveLocalIdentities(triggerSwitchRefresh: true)
         let now = Date()
         let ttl: TimeInterval = range == .all ? 300 : 45
+        let effectiveScope = scopeOverride ?? store.selectedCostScope
 
-        let codexStart = range == .currentCycle ? store.currentCycleBounds(for: .codex, now: now)?.start : nil
-        let claudeStart = range == .currentCycle ? store.currentCycleBounds(for: .claude, now: now)?.start : nil
-        let agyStart = range == .currentCycle ? store.currentCycleBounds(for: .agy, now: now)?.start : nil
+        let codexAccountID = accountOverrides[.codex] ?? store.effectiveViewingAccountID(for: .codex)
+        let claudeAccountID = accountOverrides[.claude] ?? store.effectiveViewingAccountID(for: .claude)
+        let agyAccountID = accountOverrides[.agy] ?? store.effectiveViewingAccountID(for: .agy)
 
-        let codexCustomStart = store.hasCustomCycleStart(for: .codex, now: now)
-        let claudeCustomStart = store.hasCustomCycleStart(for: .claude, now: now)
-        let agyCustomStart = store.hasCustomCycleStart(for: .agy, now: now)
+        let codexFilter = store.costAccountFilter(
+            for: .codex, accountID: codexAccountID, forceSingleAccount: range == .currentCycle, scopeOverride: effectiveScope
+        )
+        let claudeFilter = store.costAccountFilter(
+            for: .claude, accountID: claudeAccountID, forceSingleAccount: range == .currentCycle, scopeOverride: effectiveScope
+        )
+        let agyFilter = store.costAccountFilter(
+            for: .agy, accountID: agyAccountID, forceSingleAccount: range == .currentCycle, scopeOverride: effectiveScope
+        )
+        let codexCycleFilter = store.costAccountFilter(for: .codex, accountID: codexAccountID, forceSingleAccount: true)
+        let claudeCycleFilter = store.costAccountFilter(for: .claude, accountID: claudeAccountID, forceSingleAccount: true)
+        let agyCycleFilter = store.costAccountFilter(for: .agy, accountID: agyAccountID, forceSingleAccount: true)
+
+        let codexStart = range == .currentCycle ? store.currentCycleBounds(for: .codex, accountID: codexAccountID, now: now)?.start : nil
+        let claudeStart = range == .currentCycle ? store.currentCycleBounds(for: .claude, accountID: claudeAccountID, now: now)?.start : nil
+        let agyStart = range == .currentCycle ? store.currentCycleBounds(for: .agy, accountID: agyAccountID, now: now)?.start : nil
+
+        let codexCustomStart = store.hasCustomCycleStart(for: .codex, accountID: codexAccountID, now: now)
+        let claudeCustomStart = store.hasCustomCycleStart(for: .claude, accountID: claudeAccountID, now: now)
+        let agyCustomStart = store.hasCustomCycleStart(for: .agy, accountID: agyAccountID, now: now)
 
         // Scan all three providers concurrently on background actors.
         async let codexUsageTask: ProviderCostSummary? = try? costScanner.scanProvider(
-            .codex, range: range, customStart: codexStart, ttl: ttl, force: force, now: now
+            .codex, range: range, customStart: codexStart, ttl: ttl, force: force, now: now, accountFilter: codexFilter
         )
         async let claudeUsageTask: ProviderCostSummary? = try? costScanner.scanProvider(
-            .claude, range: range, customStart: claudeStart, ttl: ttl, force: force, now: now
+            .claude, range: range, customStart: claudeStart, ttl: ttl, force: force, now: now, accountFilter: claudeFilter
         )
         async let agyUsageTask: ProviderCostSummary? = try? costScanner.scanProvider(
-            .antigravity, range: range, customStart: agyStart, ttl: ttl, force: force, now: now
+            .antigravity, range: range, customStart: agyStart, ttl: ttl, force: force, now: now, accountFilter: agyFilter
         )
 
-        // Also ensure cycle spend windows for all three providers are up-to-date for quota ring cards.
-        let codex5Bounds = store.cycleWindowBounds(for: .codex, period: .fiveHours, now: now)
-        let codexWBounds = store.cycleWindowBounds(for: .codex, period: .weekly, now: now)
-        let claude5Bounds = store.cycleWindowBounds(for: .claude, period: .fiveHours, now: now)
-        let claudeWBounds = store.cycleWindowBounds(for: .claude, period: .weekly, now: now)
-        let agy5Bounds = store.cycleWindowBounds(for: .agy, period: .fiveHours, now: now)
-        let agyWBounds = store.cycleWindowBounds(for: .agy, period: .weekly, now: now)
-        let agyRouted5Bounds = store.agyRoutedCycleBounds(period: .fiveHours, now: now)
-        let agyRoutedWBounds = store.agyRoutedCycleBounds(period: .weekly, now: now)
+        // Also ensure cycle spend windows for all three providers are up-to-date for quota ring cards (strictly single-account).
+        let codex5Bounds = store.cycleWindowBounds(for: .codex, period: .fiveHours, accountID: codexAccountID, now: now)
+        let codexWBounds = store.cycleWindowBounds(for: .codex, period: .weekly, accountID: codexAccountID, now: now)
+        let claude5Bounds = store.cycleWindowBounds(for: .claude, period: .fiveHours, accountID: claudeAccountID, now: now)
+        let claudeWBounds = store.cycleWindowBounds(for: .claude, period: .weekly, accountID: claudeAccountID, now: now)
+        let agy5Bounds = store.cycleWindowBounds(for: .agy, period: .fiveHours, accountID: agyAccountID, now: now)
+        let agyWBounds = store.cycleWindowBounds(for: .agy, period: .weekly, accountID: agyAccountID, now: now)
+        let agyRouted5Bounds = store.agyRoutedCycleBounds(period: .fiveHours, accountID: agyAccountID, now: now)
+        let agyRoutedWBounds = store.agyRoutedCycleBounds(period: .weekly, accountID: agyAccountID, now: now)
 
         async let c5Cycle: CycleWindowUsage? = codex5Bounds.asyncMap {
-            try? await costScanner.scanWindow(.codex, start: $0.start, end: now, ttl: ttl, force: force)
+            try? await costScanner.scanWindow(.codex, start: $0.start, end: now, ttl: ttl, force: force, accountFilter: codexCycleFilter)
         }
         async let cWCycle: CycleWindowUsage? = codexWBounds.asyncMap {
-            try? await costScanner.scanWindow(.codex, start: $0.start, end: now, ttl: ttl, force: force)
+            try? await costScanner.scanWindow(.codex, start: $0.start, end: now, ttl: ttl, force: force, accountFilter: codexCycleFilter)
         }
         async let cl5Cycle: CycleWindowUsage? = claude5Bounds.asyncMap {
-            try? await costScanner.scanWindow(.claude, start: $0.start, end: now, ttl: ttl, force: force)
+            try? await costScanner.scanWindow(.claude, start: $0.start, end: now, ttl: ttl, force: force, accountFilter: claudeCycleFilter)
         }
         async let clWCycle: CycleWindowUsage? = claudeWBounds.asyncMap {
-            try? await costScanner.scanWindow(.claude, start: $0.start, end: now, ttl: ttl, force: force)
+            try? await costScanner.scanWindow(.claude, start: $0.start, end: now, ttl: ttl, force: force, accountFilter: claudeCycleFilter)
         }
         async let a5Cycle: CycleWindowUsage? = agy5Bounds.asyncMap {
-            try? await costScanner.scanWindow(.antigravity, start: $0.start, end: now, ttl: ttl, force: force)
+            try? await costScanner.scanWindow(.antigravity, start: $0.start, end: now, ttl: ttl, force: force, accountFilter: agyCycleFilter)
         }
         async let aWCycle: CycleWindowUsage? = agyWBounds.asyncMap {
-            try? await costScanner.scanWindow(.antigravity, start: $0.start, end: now, ttl: ttl, force: force)
+            try? await costScanner.scanWindow(.antigravity, start: $0.start, end: now, ttl: ttl, force: force, accountFilter: agyCycleFilter)
         }
         async let ar5Cycle: CycleWindowUsage? = agyRouted5Bounds.asyncMap {
-            try? await costScanner.scanWindow(.antigravity, start: $0.start, end: now, ttl: ttl, force: force, routedOnly: true)
+            try? await costScanner.scanWindow(.antigravity, start: $0.start, end: now, ttl: ttl, force: force, routedOnly: true, accountFilter: agyCycleFilter)
         }
         async let arWCycle: CycleWindowUsage? = agyRoutedWBounds.asyncMap {
-            try? await costScanner.scanWindow(.antigravity, start: $0.start, end: now, ttl: ttl, force: force, routedOnly: true)
+            try? await costScanner.scanWindow(.antigravity, start: $0.start, end: now, ttl: ttl, force: force, routedOnly: true, accountFilter: agyCycleFilter)
         }
 
         let (codexUsage, claudeUsage, agyUsage) = await (codexUsageTask, claudeUsageTask, agyUsageTask)
@@ -398,15 +434,15 @@ final class LocalDashboardServer {
         store.refreshCustomHarnesses()
 
         let codexCard = makeCodexPayload(
-            store: store, now: now, usage: codexUsage, isCustomStart: codexCustomStart,
+            store: store, accountID: codexAccountID, now: now, usage: codexUsage, isCustomStart: codexCustomStart,
             fiveUsage: c5U, weekUsage: cWU
         )
         let claudeCard = makeClaudePayload(
-            store: store, now: now, usage: claudeUsage, isCustomStart: claudeCustomStart,
+            store: store, accountID: claudeAccountID, now: now, usage: claudeUsage, isCustomStart: claudeCustomStart,
             fiveUsage: cl5U, weekUsage: clWU
         )
         let agyCard = makeAGYPayload(
-            store: store, now: now, usage: agyUsage, isCustomStart: agyCustomStart,
+            store: store, accountID: agyAccountID, now: now, usage: agyUsage, isCustomStart: agyCustomStart,
             fiveUsage: a5U, weekUsage: aWU,
             routedFiveUsage: ar5U, routedWeekUsage: arWU
         )
@@ -428,6 +464,7 @@ final class LocalDashboardServer {
         let payload = OverviewPayload(
             generatedAt: now,
             range: range.rawValue,
+            costScope: effectiveScope.rawValue,
             harnessesDir: "~/.config/ai-quota-bar/harnesses",
             legacyCodexAvailable: legacyAvailable,
             providers: [codexCard, claudeCard, agyCard],
@@ -443,27 +480,48 @@ final class LocalDashboardServer {
         return .json(data)
     }
 
+    private func makeAccountPayloads(for provider: UsageProvider, store: QuotaStore, now: Date) -> [AccountItemPayload] {
+        let accounts = store.orderedAccounts(for: provider)
+        return accounts.map { profile in
+            let proj = store.primaryRemainingProjection(for: provider, accountID: profile.id, now: now)
+            return AccountItemPayload(
+                id: profile.id,
+                shortLabel: profile.shortLabel(among: accounts),
+                fullLabel: profile.fullLabel,
+                email: profile.email,
+                plan: profile.planType?.uppercased(),
+                isActive: store.isAccountActive(profile.id, for: provider),
+                surfaceBadge: store.accountSurfaceBadge(profile.id, for: provider),
+                headlinePercent: proj.effectiveRemainingPercent,
+                isEstimated: proj.isEstimated,
+                projectionBadge: proj.badgeText,
+                hasRecentSurge: store.recentSurgeEvent(for: provider, accountID: profile.id, now: now) != nil
+            )
+        }
+    }
+
     private func makeCodexPayload(
         store: QuotaStore,
+        accountID: String?,
         now: Date,
         usage: ProviderCostSummary?,
         isCustomStart: Bool,
         fiveUsage: CycleWindowUsage?,
         weekUsage: CycleWindowUsage?
     ) -> ProviderPayload {
-        let snap = store.codexSnapshot
-        let fiveRem = snap.flatMap { $0.isFiveHourActive(at: now) ? $0.fiveHourRemainingPercent : nil }
-        let weekRem = snap.flatMap { $0.isWeeklyActive(at: now) ? $0.weeklyRemainingPercent : nil }
+        let snap = store.codexSnapshot(forAccount: accountID)
+        let fiveProj = store.codexProjection(forAccount: accountID, period: .fiveHours, now: now)
+        let weekProj = store.codexProjection(forAccount: accountID, period: .weekly, now: now)
 
         let fiveWin = makeWindowPayload(
             store: store, provider: .codex, period: .fiveHours,
-            remaining: fiveRem, resetsAt: snap?.fiveHourResetsAt,
-            scannedUsage: fiveUsage, now: now
+            projection: fiveProj,
+            scannedUsage: fiveUsage, accountID: accountID, now: now
         )
         let weekWin = makeWindowPayload(
             store: store, provider: .codex, period: .weekly,
-            remaining: weekRem, resetsAt: snap?.weeklyResetsAt,
-            scannedUsage: weekUsage, now: now
+            projection: weekProj,
+            scannedUsage: weekUsage, accountID: accountID, now: now
         )
         return ProviderPayload(
             id: "codex",
@@ -472,8 +530,12 @@ final class LocalDashboardServer {
             subtitle: "OpenAI · ChatGPT",
             accent: "#10B981",
             accentSecondary: "#14B8A6",
-            plan: snap?.planType?.uppercased(),
+            plan: snap?.planType?.uppercased() ?? store.accountProfile(for: accountID, provider: .codex)?.planType?.uppercased(),
             error: store.codexError,
+            activeAccountId: store.activeAccountID(for: .codex),
+            viewingAccountId: accountID,
+            accounts: makeAccountPayloads(for: .codex, store: store, now: now),
+            recentSurgeSummary: store.recentSurgeEvent(for: .codex, accountID: accountID, now: now)?.summaryZh,
             fiveHour: fiveWin,
             weekly: weekWin,
             extraWindows: [],
@@ -485,28 +547,29 @@ final class LocalDashboardServer {
 
     private func makeClaudePayload(
         store: QuotaStore,
+        accountID: String?,
         now: Date,
         usage: ProviderCostSummary?,
         isCustomStart: Bool,
         fiveUsage: CycleWindowUsage?,
         weekUsage: CycleWindowUsage?
     ) -> ProviderPayload {
-        let snap = store.claudeSnapshot
-        let five = snap?.allModels(.fiveHours, at: now)
-        let week = snap?.allModels(.weekly, at: now)
+        let snap = store.claudeSnapshot(forAccount: accountID)
+        let fiveProj = store.claudeProjection(forAccount: accountID, period: .fiveHours, now: now)
+        let weekProj = store.claudeProjection(forAccount: accountID, period: .weekly, now: now)
         let extras = (snap?.windows ?? [])
             .filter { $0.scope != nil && $0.isCurrent(at: now) }
             .map { ExtraWindowPayload(label: $0.scope ?? "模型", remaining: $0.remainingPercent, used: $0.usedPercent, resetsAt: $0.resetsAt) }
 
         let fiveWin = makeWindowPayload(
             store: store, provider: .claude, period: .fiveHours,
-            remaining: five?.remainingPercent, resetsAt: five?.resetsAt,
-            scannedUsage: fiveUsage, now: now
+            projection: fiveProj,
+            scannedUsage: fiveUsage, accountID: accountID, now: now
         )
         let weekWin = makeWindowPayload(
             store: store, provider: .claude, period: .weekly,
-            remaining: week?.remainingPercent, resetsAt: week?.resetsAt,
-            scannedUsage: weekUsage, now: now
+            projection: weekProj,
+            scannedUsage: weekUsage, accountID: accountID, now: now
         )
         return ProviderPayload(
             id: "claude",
@@ -515,8 +578,12 @@ final class LocalDashboardServer {
             subtitle: "Anthropic",
             accent: "#E6804D",
             accentSecondary: "#F59E0B",
-            plan: snap?.extraUsage?.enabled == true ? "EXTRA ON" : nil,
+            plan: snap?.extraUsage?.enabled == true ? "EXTRA ON" : store.accountProfile(for: accountID, provider: .claude)?.planType?.uppercased(),
             error: store.claudeError,
+            activeAccountId: store.activeAccountID(for: .claude),
+            viewingAccountId: accountID,
+            accounts: makeAccountPayloads(for: .claude, store: store, now: now),
+            recentSurgeSummary: store.recentSurgeEvent(for: .claude, accountID: accountID, now: now)?.summaryZh,
             fiveHour: fiveWin,
             weekly: weekWin,
             extraWindows: extras,
@@ -528,6 +595,7 @@ final class LocalDashboardServer {
 
     private func makeAGYPayload(
         store: QuotaStore,
+        accountID: String?,
         now: Date,
         usage: ProviderCostSummary?,
         isCustomStart: Bool,
@@ -536,8 +604,8 @@ final class LocalDashboardServer {
         routedFiveUsage: CycleWindowUsage?,
         routedWeekUsage: CycleWindowUsage?
     ) -> ProviderPayload {
-        let reading = store.currentAGYReading
-        let routedReading = store.currentAGYRoutedReading
+        let reading = store.agyReading(forAccount: accountID, routedOnly: false)
+        let routedReading = store.agyReading(forAccount: accountID, routedOnly: true)
         let groups = (reading?.groups ?? []).map { group -> AGYGroupPayload in
             let fiveB = group.buckets.first { $0.window == "5h" && reading?.isValid($0, now: now) == true }
             let weekB = group.buckets.first { $0.window == "weekly" && reading?.isValid($0, now: now) == true }
@@ -592,23 +660,18 @@ final class LocalDashboardServer {
             )
         }
 
-        let allBuckets = (reading?.groups ?? []).flatMap(\.activeBuckets)
-        let fiveBuckets = allBuckets.filter { $0.window == "5h" && reading?.isValid($0, now: now) == true }
-        let weekBuckets = allBuckets.filter { $0.window == "weekly" && reading?.isValid($0, now: now) == true }
-        let fiveRem = fiveBuckets.compactMap(\.remainingPercent).min()
-        let fiveReset = fiveBuckets.compactMap(\.resetsAt).filter { $0 > now }.min()
-        let weekRem = weekBuckets.compactMap(\.remainingPercent).min()
-        let weekReset = weekBuckets.compactMap(\.resetsAt).filter { $0 > now }.min()
+        let fiveProj = store.agyProjection(forAccount: accountID, period: .fiveHours, now: now)
+        let weekProj = store.agyProjection(forAccount: accountID, period: .weekly, now: now)
 
         let fiveWin = makeWindowPayload(
             store: store, provider: .agy, period: .fiveHours,
-            remaining: fiveRem, resetsAt: fiveReset,
-            scannedUsage: fiveUsage, now: now
+            projection: fiveProj,
+            scannedUsage: fiveUsage, accountID: accountID, now: now
         )
         let weekWin = makeWindowPayload(
             store: store, provider: .agy, period: .weekly,
-            remaining: weekRem, resetsAt: weekReset,
-            scannedUsage: weekUsage, now: now
+            projection: weekProj,
+            scannedUsage: weekUsage, accountID: accountID, now: now
         )
         return ProviderPayload(
             id: "agy",
@@ -617,8 +680,12 @@ final class LocalDashboardServer {
             subtitle: "Google Gemini · AGY",
             accent: "#8B5CF6",
             accentSecondary: "#3B82F6",
-            plan: reading?.source,
+            plan: reading?.accountPlan ?? store.accountProfile(for: accountID, provider: .agy)?.planType ?? reading?.source,
             error: store.agyError,
+            activeAccountId: store.activeAccountID(for: .agy),
+            viewingAccountId: accountID,
+            accounts: makeAccountPayloads(for: .agy, store: store, now: now),
+            recentSurgeSummary: store.recentSurgeEvent(for: .agy, accountID: accountID, now: now)?.summaryZh,
             fiveHour: fiveWin,
             weekly: weekWin,
             extraWindows: [],
@@ -632,26 +699,28 @@ final class LocalDashboardServer {
         store: QuotaStore,
         provider: UsageProvider,
         period: StatusQuotaPeriod,
-        remaining: Double?,
-        resetsAt: Date?,
+        projection: QuotaWindowProjection,
         scannedUsage: CycleWindowUsage?,
+        accountID: String?,
         now: Date
     ) -> WindowPayload {
+        let remaining = projection.effectiveRemainingPercent
+        let resetsAt = projection.officialResetsAt ?? projection.estimatedNextResetAt
         let usedPct = remaining.map { max(0, min(100, 100 - $0)) }
-        let config = store.cycleBudgetConfig(for: provider, period: period)
+        let config = store.cycleBudgetConfig(for: provider, period: period, accountID: accountID)
         let customStart = config.effectiveCustomStart(for: resetsAt)
         let localUSD = scannedUsage?.usd ?? 0
         let extraUSD = config.effectiveExtraUsed(for: resetsAt)
         let totalUsed = max(0, localUSD + extraUSD)
         let impliedMax: Double? = {
-            if let usedPct, usedPct >= 2.0, totalUsed > 0.01 {
+            if !projection.isEstimated, let usedPct, usedPct >= 2.0, totalUsed > 0.01 {
                 return totalUsed / (usedPct / 100.0)
             }
             return nil
         }()
         let effectiveMax = config.maxUSD ?? impliedMax
         let duration: TimeInterval = period == .fiveHours ? 5 * 3600 : 7 * 86400
-        let start = scannedUsage?.start ?? customStart ?? resetsAt?.addingTimeInterval(-duration)
+        let start = scannedUsage?.start ?? customStart ?? projection.inferredResetAt ?? resetsAt?.addingTimeInterval(-duration)
 
         return WindowPayload(
             remaining: remaining,
@@ -661,7 +730,11 @@ final class LocalDashboardServer {
             cycleMaxUSD: effectiveMax,
             isMaxEstimated: config.maxUSD == nil && impliedMax != nil,
             cycleStart: start,
-            isCustomStart: customStart != nil
+            isCustomStart: customStart != nil,
+            isEstimated: projection.isEstimated,
+            projectionBadge: projection.badgeText,
+            projectionNote: projection.isEstimated ? projection.resetCaption : nil,
+            projectionDetail: projection.detailExplanation
         )
     }
 
@@ -822,11 +895,26 @@ final class LocalDashboardServer {
     private struct OverviewPayload: Encodable {
         let generatedAt: Date
         let range: String
+        let costScope: String
         let harnessesDir: String
         let legacyCodexAvailable: Bool
         let providers: [ProviderPayload]
         let harnesses: [CustomHarnessSnapshot]
         let alarms: [AlarmPayload]
+    }
+
+    private struct AccountItemPayload: Encodable {
+        let id: String
+        let shortLabel: String
+        let fullLabel: String
+        let email: String?
+        let plan: String?
+        let isActive: Bool
+        let surfaceBadge: String?
+        let headlinePercent: Double?
+        let isEstimated: Bool
+        let projectionBadge: String?
+        let hasRecentSurge: Bool
     }
 
     private struct ProviderPayload: Encodable {
@@ -838,6 +926,10 @@ final class LocalDashboardServer {
         let accentSecondary: String
         let plan: String?
         let error: String?
+        let activeAccountId: String?
+        let viewingAccountId: String?
+        let accounts: [AccountItemPayload]
+        let recentSurgeSummary: String?
         let fiveHour: WindowPayload
         let weekly: WindowPayload
         let extraWindows: [ExtraWindowPayload]
@@ -855,6 +947,10 @@ final class LocalDashboardServer {
         let isMaxEstimated: Bool
         let cycleStart: Date?
         let isCustomStart: Bool
+        let isEstimated: Bool
+        let projectionBadge: String?
+        let projectionNote: String?
+        let projectionDetail: String?
     }
 
     private struct ExtraWindowPayload: Encodable {

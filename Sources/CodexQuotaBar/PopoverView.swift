@@ -35,8 +35,14 @@ struct PopoverRootView: View {
     @State private var showingWidgetConfig: Bool
     @State private var hoveredBucketIndex: Int?
     @State private var showingRoutedUsageDetails = false
+    @State private var renamingAccountID: String?
+    @State private var renameDraftText = ""
 
-    init(store: QuotaStore, initialPage: PopoverInitialPage = .main, onQuit: @escaping () -> Void) {
+    init(
+        store: QuotaStore,
+        initialPage: PopoverInitialPage = .main,
+        onQuit: @escaping () -> Void
+    ) {
         self.store = store
         self.onQuit = onQuit
         _showingWidgetConfig = State(initialValue: initialPage == .widgetConfig)
@@ -87,20 +93,27 @@ struct PopoverRootView: View {
         }
         .frame(width: 368)
         .fixedSize(horizontal: false, vertical: true)
-        .onChange(of: store.selectedTabProvider) { _ in hoveredBucketIndex = nil }
+        .onChange(of: store.selectedTabProvider) { _ in
+            hoveredBucketIndex = nil
+            renamingAccountID = nil
+        }
         .onChange(of: store.selectedUsageRange) { _ in hoveredBucketIndex = nil }
+        .onChange(of: store.viewingAccountIDs) { _ in hoveredBucketIndex = nil }
     }
 
     // MARK: - Main Dashboard Body
 
     private var mainBody: some View {
         let now = Date()
-        return VStack(spacing: 12) {
+        return VStack(spacing: 11) {
             // 1. All-3-at-a-glance Provider Switcher Strip
             providerTabStrip(now: now)
 
             // 2. Active Provider Context Line + Quick Actions
             activeProviderMetaBar(now: now)
+
+            // 2b. Multi-Account Switcher / Identity Pill Bar (shown whenever >=1 account is recognized)
+            accountSwitcherBar(for: activeProvider, now: now)
 
             // 3. Hero Quota Rings
             activeProviderQuotaSection(now: now)
@@ -246,14 +259,27 @@ struct PopoverRootView: View {
     private func activeProviderMetaBar(now: Date) -> some View {
         let isPinned = store.selectedStatusProvider == activeProvider
         let err = activeProviderError
+        let viewingID = store.effectiveViewingAccountID(for: activeProvider)
+        let profilePlan = store.accountProfile(for: viewingID, provider: activeProvider)?.planType
+        let resolvedPlan: String? = {
+            switch activeProvider {
+            case .codex:
+                return (store.codexSnapshot?.planType ?? profilePlan)?.capitalized
+            case .claude:
+                return profilePlan?.capitalized
+            case .agy:
+                return store.currentAGYReading?.accountPlan ?? profilePlan
+            }
+        }()
 
         return HStack(spacing: 6) {
             Text(activeProvider.title)
                 .font(.system(size: 13, weight: .semibold))
 
-            if activeProvider == .codex, let plan = store.codexSnapshot?.planType?.capitalized {
-                PillTag(text: plan, tint: activeProvider.accent)
-            } else if activeProvider == .claude, store.claudeSnapshot?.extraUsage?.enabled == true {
+            if let resolvedPlan, !resolvedPlan.isEmpty {
+                PillTag(text: resolvedPlan, tint: activeProvider.accent)
+            }
+            if activeProvider == .claude, store.claudeSnapshot?.extraUsage?.enabled == true {
                 PillTag(text: "超额已开", tint: activeProvider.accent)
             }
 
@@ -308,6 +334,175 @@ struct PopoverRootView: View {
         .padding(.horizontal, 2)
     }
 
+    // MARK: - 2b. Multi-Account Switcher & Inline Alias Bar
+
+    @ViewBuilder
+    private func accountSwitcherBar(for provider: UsageProvider, now: Date) -> some View {
+        let accounts = store.orderedAccounts(for: provider)
+        if !accounts.isEmpty {
+            let viewingID = store.effectiveViewingAccountID(for: provider)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 5) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(accounts) { account in
+                                let isViewing = account.id == viewingID
+                                let isLive = store.isAccountActive(account.id, for: provider)
+                                let surfaceTag = store.accountSurfaceBadge(account.id, for: provider)
+                                let shortLabel = account.shortLabel(among: accounts)
+                                let proj = store.primaryRemainingProjection(for: provider, accountID: account.id, now: now)
+                                let pct = proj.effectiveRemainingPercent
+
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        store.selectViewingAccount(account.id, for: provider)
+                                        if renamingAccountID != nil && renamingAccountID != account.id {
+                                            renamingAccountID = nil
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Circle()
+                                            .fill(isLive ? Color.green : Color.secondary.opacity(0.45))
+                                            .frame(width: 5.5, height: 5.5)
+
+                                        Text(shortLabel)
+                                            .font(.system(size: 10.5, weight: isViewing ? .semibold : .medium))
+                                            .foregroundStyle(isViewing ? .primary : .secondary)
+                                            .lineLimit(1)
+
+                                        if let surfaceTag {
+                                            Text(surfaceTag)
+                                                .font(.system(size: 8.5, weight: .semibold))
+                                                .foregroundStyle(provider.accent)
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill(provider.accent.opacity(0.14)))
+                                        }
+
+                                        if accounts.count >= 2, let pct {
+                                            Text("\(proj.isEstimated ? "~" : "")\(QuotaFormatters.percent(pct))")
+                                                .font(.system(size: 9.8, weight: .semibold, design: .rounded).monospacedDigit())
+                                                .foregroundStyle(isViewing ? provider.accent : .secondary)
+                                        }
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        Capsule()
+                                            .fill(isViewing ? provider.accent.opacity(0.16) : Color.primary.opacity(0.045))
+                                    )
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(
+                                                isViewing ? provider.accent.opacity(0.55) : Color.primary.opacity(0.08),
+                                                lineWidth: isViewing ? 0.9 : 0.5
+                                            )
+                                    )
+                                    .contentShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .help("\(account.fullLabel)\(isLive ? " · 当前活跃" : " · 缓存账号")\n\(proj.detailExplanation)\n（右键可设别名）")
+                                .contextMenu {
+                                    Button("重命名别名…") {
+                                        renameDraftText = account.trimmedAlias ?? ""
+                                        withAnimation(.easeOut(duration: 0.14)) {
+                                            renamingAccountID = account.id
+                                        }
+                                    }
+                                    if !isLive {
+                                        Divider()
+                                        Button("移除此缓存账号", role: .destructive) {
+                                            store.removeCachedAccount(account.id, for: provider)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let targetID = viewingID,
+                       let currentAccount = accounts.first(where: { $0.id == targetID }) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                if renamingAccountID == targetID {
+                                    renamingAccountID = nil
+                                } else {
+                                    renameDraftText = currentAccount.trimmedAlias ?? ""
+                                    renamingAccountID = targetID
+                                }
+                            }
+                        } label: {
+                            Image(systemName: renamingAccountID == targetID ? "xmark.circle.fill" : "pencil")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 22)
+                                .background(Circle().fill(Color.primary.opacity(0.05)))
+                        }
+                        .buttonStyle(.plain)
+                        .help("给账号设置自定义别名（如 主号 / 小号）")
+                    }
+                }
+
+                if let editID = renamingAccountID,
+                   let editing = accounts.first(where: { $0.id == editID }) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            TextField("别名（如 主号 / 小号）", text: $renameDraftText)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                .font(.system(size: 11))
+                                .onSubmit {
+                                    store.setAccountAlias(renameDraftText, for: editID, provider: provider)
+                                    renamingAccountID = nil
+                                }
+                            Button("保存") {
+                                store.setAccountAlias(renameDraftText, for: editID, provider: provider)
+                                renamingAccountID = nil
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                        }
+                        HStack(spacing: 5) {
+                            ForEach(["主号", "小号", "工作", "Pro"], id: \.self) { preset in
+                                Button(preset) {
+                                    store.setAccountAlias(preset, for: editID, provider: provider)
+                                    renamingAccountID = nil
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            }
+                            Spacer(minLength: 0)
+                            if let email = editing.email {
+                                Text(email)
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            if !store.isAccountActive(editID, for: provider) {
+                                Button("移除") {
+                                    store.removeCachedAccount(editID, for: provider)
+                                    renamingAccountID = nil
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(.red.opacity(0.85))
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .background(cardBackground(cornerRadius: 9))
+                    .overlay(cardBorder(cornerRadius: 9))
+                }
+            }
+        }
+    }
+
     private var activeProviderError: String? {
         switch activeProvider {
         case .codex: store.codexError
@@ -317,16 +512,29 @@ struct PopoverRootView: View {
     }
 
     private func activeProviderSourceCaption(now: Date) -> String {
+        let proj = store.primaryRemainingProjection(for: activeProvider, accountID: store.effectiveViewingAccountID(for: activeProvider), now: now)
         switch activeProvider {
         case .codex:
-            guard let snap = store.codexSnapshot else { return store.isRefreshingCodex ? "读取中…" : "待读取" }
-            return "\(snap.source.label) · \(QuotaFormatters.relativeAge(since: snap.observedAt, now: now))"
+            guard let snap = store.codexSnapshot else {
+                if proj.isEstimated && proj.hasDisplayableValue { return "本地推算 · 切回自动校准" }
+                return store.isRefreshingCodex ? "读取中…" : "待读取"
+            }
+            let prefix = proj.isEstimated ? "推算已重置 · 上次 " : ""
+            return "\(prefix)\(snap.source.label) · \(QuotaFormatters.relativeAge(since: snap.observedAt, now: now))"
         case .claude:
-            guard let snap = store.claudeSnapshot else { return store.isRefreshingClaude ? "读取中…" : "待读取" }
-            return "\(snap.source.label) · \(QuotaFormatters.relativeAge(since: snap.observedAt, now: now))"
+            guard let snap = store.claudeSnapshot else {
+                if proj.isEstimated && proj.hasDisplayableValue { return "本地推算 · 切回自动校准" }
+                return store.isRefreshingClaude ? "读取中…" : "待读取"
+            }
+            let prefix = proj.isEstimated ? "推算已重置 · 上次 " : ""
+            return "\(prefix)\(snap.source.label) · \(QuotaFormatters.relativeAge(since: snap.observedAt, now: now))"
         case .agy:
-            guard let reading = store.currentAGYReading else { return store.isRefreshingAGY ? "读取中…" : "待读取" }
-            return "\(reading.source) · \(QuotaFormatters.relativeAge(since: reading.checkedAt, now: now))"
+            guard let reading = store.currentAGYReading else {
+                if proj.isEstimated && proj.hasDisplayableValue { return "本地推算 · 点刷新可校准" }
+                return store.isRefreshingAGY ? "读取中…" : "待读取"
+            }
+            let prefix = proj.isEstimated ? "推算已重置 · 上次 " : ""
+            return "\(prefix)\(reading.source) · \(QuotaFormatters.relativeAge(since: reading.checkedAt, now: now))"
         }
     }
 
@@ -344,53 +552,85 @@ struct PopoverRootView: View {
         }
     }
 
-    private func codexQuotaHero(now: Date) -> some View {
-        VStack(spacing: 8) {
-            if let snap = store.codexSnapshot {
-                let fiveUsedPct = snap.fiveHourRemainingPercent.map { max(0, 100 - $0) }
-                let weekUsedPct = snap.weeklyUsedPercent
-                let fiveCycle = store.cyclePresentation(
-                    for: .codex, period: .fiveHours, usedPercent: fiveUsedPct, resetsAt: snap.fiveHourResetsAt, now: now
-                )
-                let weekCycle = store.cyclePresentation(
-                    for: .codex, period: .weekly, usedPercent: weekUsedPct, resetsAt: snap.weeklyResetsAt, now: now
-                )
+    /// Unified two-ring hero layout shared across Codex, Claude, and Antigravity (Gemini native models).
+    private func dualQuotaRingRow(
+        provider: UsageProvider,
+        fiveProj: QuotaWindowProjection,
+        weekProj: QuotaWindowProjection,
+        showUsed: Bool = false,
+        now: Date
+    ) -> some View {
+        let fiveEff = fiveProj.effectiveRemainingPercent
+        let weekEff = weekProj.effectiveRemainingPercent
+        let fiveUsed = fiveEff.map { max(0, 100 - $0) }
+        let weekUsed = weekEff.map { max(0, 100 - $0) }
+        let fiveCycle = store.cyclePresentation(
+            for: provider,
+            period: .fiveHours,
+            usedPercent: fiveProj.isEstimated ? nil : fiveUsed,
+            resetsAt: fiveProj.officialResetsAt ?? fiveProj.estimatedNextResetAt,
+            now: now
+        )
+        let weekCycle = store.cyclePresentation(
+            for: provider,
+            period: .weekly,
+            usedPercent: weekProj.isEstimated ? nil : weekUsed,
+            resetsAt: weekProj.officialResetsAt ?? weekProj.estimatedNextResetAt,
+            now: now
+        )
 
-                HStack(spacing: 10) {
-                    QuotaRingCard(
-                        title: "5 小时窗口",
-                        caption: "剩余",
-                        displayPercent: snap.fiveHourRemainingPercent,
-                        remainingPercent: snap.fiveHourRemainingPercent,
-                        resetCountdown: snap.fiveHourResetsAt.map { QuotaFormatters.countdown(until: $0, now: now) + "后重置" },
-                        resetClock: snap.fiveHourResetsAt.map { QuotaFormatters.shortDate($0) },
-                        isExpired: !snap.isFiveHourActive(at: now),
-                        cycleUsage: fiveCycle,
-                        accent: UsageProvider.codex.accent,
-                        accentSecondary: UsageProvider.codex.accentSecondary,
-                        onEditCycle: {
-                            withAnimation(.easeInOut(duration: 0.15)) { showingCycleBudgetEditor = true }
-                        }
-                    )
-
-                    QuotaRingCard(
-                        title: "每周窗口",
-                        caption: "剩余",
-                        displayPercent: snap.weeklyRemainingPercent,
-                        remainingPercent: snap.weeklyRemainingPercent,
-                        resetCountdown: snap.weeklyResetsAt.map { QuotaFormatters.countdown(until: $0, now: now) + "后重置" },
-                        resetClock: snap.weeklyResetsAt.map { QuotaFormatters.shortDate($0) },
-                        isExpired: !snap.isWeeklyActive(at: now),
-                        cycleUsage: weekCycle,
-                        accent: UsageProvider.codex.accent,
-                        accentSecondary: UsageProvider.codex.accentSecondary,
-                        onEditCycle: {
-                            withAnimation(.easeInOut(duration: 0.15)) { showingCycleBudgetEditor = true }
-                        }
-                    )
+        return HStack(spacing: 10) {
+            QuotaRingCard(
+                title: "5 小时窗口",
+                caption: fiveProj.isEstimated ? "推算剩余" : (showUsed ? "已用" : "剩余"),
+                displayPercent: fiveProj.isEstimated ? fiveEff : (showUsed ? fiveUsed : fiveEff),
+                remainingPercent: fiveEff,
+                resetCountdown: fiveProj.isEstimated ? nil : fiveProj.officialResetsAt.map { QuotaFormatters.countdown(until: $0, now: now) + "后重置" },
+                resetClock: fiveProj.isEstimated ? nil : fiveProj.officialResetsAt.map { QuotaFormatters.shortDate($0) },
+                isExpired: false,
+                isEstimated: fiveProj.isEstimated,
+                customCaption: fiveProj.isEstimated ? fiveProj.resetCaption : nil,
+                tooltipText: fiveProj.detailExplanation,
+                cycleUsage: fiveCycle,
+                accent: provider.accent,
+                accentSecondary: provider.accentSecondary,
+                onEditCycle: {
+                    withAnimation(.easeInOut(duration: 0.15)) { showingCycleBudgetEditor = true }
                 }
+            )
 
-                if let credits = snap.creditsDisplayValue {
+            QuotaRingCard(
+                title: "每周窗口",
+                caption: weekProj.isEstimated ? "推算剩余" : (showUsed ? "已用" : "剩余"),
+                displayPercent: weekProj.isEstimated ? weekEff : (showUsed ? weekUsed : weekEff),
+                remainingPercent: weekEff,
+                resetCountdown: weekProj.isEstimated ? nil : weekProj.officialResetsAt.map { QuotaFormatters.countdown(until: $0, now: now) + "后重置" },
+                resetClock: weekProj.isEstimated ? nil : weekProj.officialResetsAt.map { QuotaFormatters.shortDate($0) },
+                isExpired: false,
+                isEstimated: weekProj.isEstimated,
+                customCaption: weekProj.isEstimated ? weekProj.resetCaption : nil,
+                tooltipText: weekProj.detailExplanation,
+                cycleUsage: weekCycle,
+                accent: provider.accent,
+                accentSecondary: provider.accentSecondary,
+                onEditCycle: {
+                    withAnimation(.easeInOut(duration: 0.15)) { showingCycleBudgetEditor = true }
+                }
+            )
+        }
+    }
+
+    private func codexQuotaHero(now: Date) -> some View {
+        let snap = store.codexSnapshot
+        let fiveProj = store.codexProjection(period: .fiveHours, now: now)
+        let weekProj = store.codexProjection(period: .weekly, now: now)
+        let canRenderRings = snap != nil || fiveProj.effectiveRemainingPercent != nil || weekProj.effectiveRemainingPercent != nil
+
+        return VStack(spacing: 8) {
+            if canRenderRings {
+                dualQuotaRingRow(provider: .codex, fiveProj: fiveProj, weekProj: weekProj, now: now)
+
+                if let credits = snap?.creditsDisplayValue {
                     HStack(spacing: 6) {
                         Image(systemName: "sparkles")
                             .font(.system(size: 10))
@@ -418,51 +658,16 @@ struct PopoverRootView: View {
 
     private func claudeQuotaHero(now: Date) -> some View {
         let showUsed = store.claudeShowUsed
+        let snap = store.claudeSnapshot
+        let fiveProj = store.claudeProjection(period: .fiveHours, now: now)
+        let weekProj = store.claudeProjection(period: .weekly, now: now)
+        let canRenderRings = snap != nil || fiveProj.effectiveRemainingPercent != nil || weekProj.effectiveRemainingPercent != nil
+
         return VStack(spacing: 8) {
-            if let snap = store.claudeSnapshot {
-                let five = snap.allModelsUnfiltered(.fiveHours)
-                let week = snap.allModelsUnfiltered(.weekly)
-                let scoped = snap.windows.filter { $0.period == .weekly && $0.scope != nil && $0.isCurrent(at: now) }
-                let fiveCycle = store.cyclePresentation(
-                    for: .claude, period: .fiveHours, usedPercent: five?.usedPercent, resetsAt: five?.resetsAt, now: now
-                )
-                let weekCycle = store.cyclePresentation(
-                    for: .claude, period: .weekly, usedPercent: week?.usedPercent, resetsAt: week?.resetsAt, now: now
-                )
+            if canRenderRings {
+                let scoped = snap?.windows.filter { $0.period == .weekly && $0.scope != nil && $0.isCurrent(at: now) } ?? []
 
-                HStack(spacing: 10) {
-                    QuotaRingCard(
-                        title: "5 小时窗口",
-                        caption: showUsed ? "已用" : "剩余",
-                        displayPercent: five.map { showUsed ? $0.usedPercent : $0.remainingPercent },
-                        remainingPercent: five?.remainingPercent,
-                        resetCountdown: five?.resetsAt.map { QuotaFormatters.countdown(until: $0, now: now) + "后重置" },
-                        resetClock: five?.resetsAt.map { QuotaFormatters.shortDate($0) },
-                        isExpired: five.map { !$0.isCurrent(at: now) } ?? false,
-                        cycleUsage: fiveCycle,
-                        accent: UsageProvider.claude.accent,
-                        accentSecondary: UsageProvider.claude.accentSecondary,
-                        onEditCycle: {
-                            withAnimation(.easeInOut(duration: 0.15)) { showingCycleBudgetEditor = true }
-                        }
-                    )
-
-                    QuotaRingCard(
-                        title: "每周窗口",
-                        caption: showUsed ? "已用" : "剩余",
-                        displayPercent: week.map { showUsed ? $0.usedPercent : $0.remainingPercent },
-                        remainingPercent: week?.remainingPercent,
-                        resetCountdown: week?.resetsAt.map { QuotaFormatters.countdown(until: $0, now: now) + "后重置" },
-                        resetClock: week?.resetsAt.map { QuotaFormatters.shortDate($0) },
-                        isExpired: week.map { !$0.isCurrent(at: now) } ?? false,
-                        cycleUsage: weekCycle,
-                        accent: UsageProvider.claude.accent,
-                        accentSecondary: UsageProvider.claude.accentSecondary,
-                        onEditCycle: {
-                            withAnimation(.easeInOut(duration: 0.15)) { showingCycleBudgetEditor = true }
-                        }
-                    )
-                }
+                dualQuotaRingRow(provider: .claude, fiveProj: fiveProj, weekProj: weekProj, showUsed: showUsed, now: now)
 
                 if !scoped.isEmpty {
                     HStack(spacing: 6) {
@@ -517,68 +722,39 @@ struct PopoverRootView: View {
     private func agyQuotaHero(now: Date) -> some View {
         let nativeReading = store.currentAGYReading
         let routedReading = store.currentAGYRoutedReading
-        let hasNative = nativeReading.map { !$0.groups.isEmpty } ?? false
+        let fiveProj = store.agyProjection(period: .fiveHours, now: now)
+        let weekProj = store.agyProjection(period: .weekly, now: now)
+        let nativeGroups = nativeReading?.groups ?? []
+        let hasMultipleNativeGroups = nativeGroups.count > 1
+        let hasNativeData = !nativeGroups.isEmpty || fiveProj.effectiveRemainingPercent != nil || weekProj.effectiveRemainingPercent != nil
         let hasRouted = routedReading.map { !$0.groups.isEmpty } ?? false
 
         return VStack(spacing: 8) {
-            if hasNative || hasRouted {
-                if let reading = nativeReading, !reading.groups.isEmpty {
+            if hasNativeData || hasRouted {
+                if hasMultipleNativeGroups, let reading = nativeReading {
                     ForEach(reading.groups, id: \.name) { group in
                         let valid = group.buckets.filter { reading.isValid($0, now: now) }
                         let five = valid.first { $0.window == "5h" }
                         let week = valid.first { $0.window == "weekly" }
-                        if five != nil || week != nil {
+                        if five != nil || week != nil || fiveProj.isEstimated || weekProj.isEstimated {
                             AGYGroupRingCard(
                                 name: Self.shortAGYGroupName(group.name),
                                 fiveHour: five,
                                 weekly: week,
+                                fiveProjection: five == nil ? fiveProj : nil,
+                                weekProjection: week == nil ? weekProj : nil,
                                 now: now,
                                 accent: UsageProvider.agy.accent,
                                 accentSecondary: UsageProvider.agy.accentSecondary
                             )
                         }
                     }
-
-                    // Compact cycle budget summary bar for AGY native Gemini models only (clickable to edit 5h & weekly limits)
-                    let fiveMin = reading.groups.flatMap(\.activeBuckets)
-                        .filter { $0.window == "5h" && reading.isValid($0, now: now) }
-                        .compactMap(\.remainingPercent).min()
-                    let weekMin = reading.groups.flatMap(\.activeBuckets)
-                        .filter { $0.window == "weekly" && reading.isValid($0, now: now) }
-                        .compactMap(\.remainingPercent).min()
-                    let fiveCycle = store.cyclePresentation(
-                        for: .agy,
-                        period: .fiveHours,
-                        usedPercent: fiveMin.map { max(0, 100 - $0) },
-                        resetsAt: store.cycleWindowBounds(for: .agy, period: .fiveHours, now: now)?.resetsAt,
-                        now: now
-                    )
-                    let weekCycle = store.cyclePresentation(
-                        for: .agy,
-                        period: .weekly,
-                        usedPercent: weekMin.map { max(0, 100 - $0) },
-                        resetsAt: store.cycleWindowBounds(for: .agy, period: .weekly, now: now)?.resetsAt,
-                        now: now
-                    )
-                    HStack(spacing: 6) {
-                        CycleBudgetMiniPill(
-                            prefix: "5h",
-                            cycle: fiveCycle,
-                            accent: UsageProvider.agy.accent
-                        ) {
-                            withAnimation(.easeInOut(duration: 0.15)) { showingCycleBudgetEditor = true }
-                        }
-                        CycleBudgetMiniPill(
-                            prefix: "周",
-                            cycle: weekCycle,
-                            accent: UsageProvider.agy.accent
-                        ) {
-                            withAnimation(.easeInOut(duration: 0.15)) { showingCycleBudgetEditor = true }
-                        }
-                    }
+                } else if hasNativeData {
+                    // Unified 2-ring hero layout identical to Codex & Claude (native Gemini models)
+                    dualQuotaRingRow(provider: .agy, fiveProj: fiveProj, weekProj: weekProj, now: now)
                 }
 
-                // Separate routed third-party model quota rings (e.g. Claude / GPT / Opus) — excluded from menu bar & main totals
+                // Separate routed third-party model quota card (Claude / GPT / Opus) — excluded from menu bar & main totals
                 if let routed = routedReading, !routed.groups.isEmpty {
                     ForEach(routed.groups, id: \.name) { group in
                         let valid = group.buckets.filter { routed.isValid($0, now: now) }
@@ -614,8 +790,8 @@ struct PopoverRootView: View {
                 }
             } else {
                 emptyQuotaBanner(
-                    text: store.isRefreshingAGY ? "正在查询 Antigravity 额度…" : (store.agyError ?? "点击刷新获取当前额度"),
-                    actionTitle: "读取"
+                    text: store.isRefreshingAGY ? "正在查询 Antigravity 额度…" : (store.agyError ?? "点击刷新获取当前账号额度"),
+                    actionTitle: "刷新"
                 ) { store.refreshAGYManual() }
             }
         }
@@ -672,11 +848,49 @@ struct PopoverRootView: View {
         let isLoading = store.isLoadingCurrentCost
 
         return VStack(alignment: .leading, spacing: 10) {
-            // Card Header + Range Segmented Control
-            HStack(spacing: 6) {
+            // Card Header + Account Scope Toggle + Range Segmented Control
+            HStack(spacing: 5) {
                 Text("用量估算")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.secondary)
+
+                if store.hasMultipleAccounts(for: activeProvider) {
+                    if store.selectedUsageRange == .currentCycle {
+                        Text("单号")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(activeProvider.accent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(activeProvider.accent.opacity(0.14)))
+                            .help("当前周期花费严格按当前选中账号统计，保证推算上限准确")
+                    } else {
+                        HStack(spacing: 1) {
+                            ForEach(UsageCostScope.allCases, id: \.self) { scope in
+                                let chosen = store.selectedCostScope == scope
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        store.selectCostScope(scope)
+                                    }
+                                } label: {
+                                    Text(scope.shortTitle)
+                                        .font(.system(size: 9, weight: chosen ? .semibold : .regular))
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            Capsule().fill(chosen ? activeProvider.accent.opacity(0.20) : Color.clear)
+                                        )
+                                        .foregroundStyle(chosen ? activeProvider.accent : .secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(1.5)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        .help("切换查看当前选中账号或本机全部账号汇总消费")
+                    }
+                }
 
                 if isLoading {
                     ProgressView()
@@ -1208,7 +1422,7 @@ struct PopoverRootView: View {
             }
 
             HStack {
-                Text("v2.4 · 面板关闭即停止统计，零后台轮询")
+                Text("v2.7 · 面板关闭即停止统计，零后台轮询")
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
                 Spacer()
@@ -1230,12 +1444,26 @@ struct PopoverRootView: View {
     private var footerBar: some View {
         VStack(spacing: 4) {
             if let notice = store.dashboardNotice {
-                Text(notice)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.top, 6)
+                HStack(spacing: 6) {
+                    Text(notice)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            store.dismissDashboardNotice()
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 16, height: 16)
+                    }
+                    .buttonStyle(.plain)
+                    .help("关闭提示")
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
             }
 
             HStack(spacing: 6) {
@@ -1243,9 +1471,10 @@ struct PopoverRootView: View {
 
                 Spacer(minLength: 4)
 
-                FooterPillButton(
-                    title: "小窗",
-                    systemName: store.showDesktopWidget ? "macwindow.on.rectangle" : "macwindow"
+                CompactToolbarIcon(
+                    systemName: store.showDesktopWidget ? "macwindow.on.rectangle" : "macwindow",
+                    tint: showingWidgetConfig ? Color.accentColor : nil,
+                    helpText: store.showDesktopWidget ? "桌面小窗设置与自定义内容" : "在桌面添加 2×2 环形小窗并自定义内容"
                 ) {
                     withAnimation(.easeInOut(duration: 0.15)) {
                         showingSettings = false
@@ -1254,7 +1483,6 @@ struct PopoverRootView: View {
                         showingWidgetConfig.toggle()
                     }
                 }
-                .help(store.showDesktopWidget ? "桌面小窗设置与自定义内容" : "在桌面添加 2×2 环形小窗并自定义内容")
 
                 FooterPillButton(
                     title: store.openingDashboard ? "打开中…" : "详细用量",
@@ -1350,6 +1578,9 @@ private struct QuotaRingCard: View {
     let resetCountdown: String?
     let resetClock: String?
     let isExpired: Bool
+    var isEstimated: Bool = false
+    var customCaption: String? = nil
+    var tooltipText: String? = nil
     let cycleUsage: QuotaStore.CycleUsagePresentation
     let accent: Color
     let accentSecondary: Color
@@ -1366,25 +1597,26 @@ private struct QuotaRingCard: View {
                     Circle()
                         .trim(from: 0, to: CGFloat(fraction))
                         .stroke(
-                            AngularGradient(
+                            LinearGradient(
                                 colors: ringColors,
-                                center: .center,
-                                startAngle: .degrees(-90),
-                                endAngle: .degrees(270)
+                                startPoint: .topTrailing,
+                                endPoint: .bottomLeading
                             ),
-                            style: StrokeStyle(lineWidth: 6.5, lineCap: .round)
+                            style: isEstimated
+                                ? StrokeStyle(lineWidth: 6.5, lineCap: .round, dash: [6, 4.5])
+                                : StrokeStyle(lineWidth: 6.5, lineCap: .round)
                         )
                         .rotationEffect(.degrees(-90))
-                        .opacity(isExpired ? 0.45 : 1.0)
+                        .opacity(isExpired ? 0.45 : (isEstimated ? 0.82 : 1.0))
                 }
 
                 VStack(spacing: 0) {
-                    Text(displayPercent.map { QuotaFormatters.percent($0) } ?? "—")
-                        .font(.system(size: 18, weight: .bold, design: .rounded).monospacedDigit())
+                    Text(displayPercent.map { "\(isEstimated ? "~" : "")\(QuotaFormatters.percent($0))" } ?? "—")
+                        .font(.system(size: isEstimated ? 16.5 : 18, weight: .bold, design: .rounded).monospacedDigit())
                         .foregroundStyle(isExpired ? .secondary : .primary)
                     Text(caption)
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 9.2, weight: .medium))
+                        .foregroundStyle(isEstimated ? AnyShapeStyle(Color.mint) : AnyShapeStyle(.tertiary))
                 }
             }
             .frame(width: 76, height: 76)
@@ -1394,25 +1626,35 @@ private struct QuotaRingCard: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.primary.opacity(0.9))
 
-                if isExpired {
-                    Text("已重置 · 待刷新")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.orange)
-                } else if let countdown = resetCountdown {
-                    Text(countdown)
-                        .font(.system(size: 10).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    if let clock = resetClock {
-                        Text(clock)
-                            .font(.system(size: 9.5).monospacedDigit())
+                VStack(spacing: 1.5) {
+                    if let customCaption, !customCaption.isEmpty {
+                        Text(customCaption)
+                            .font(.system(size: 9.8).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if isExpired {
+                        Text("已重置 · 待刷新")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                    } else if let countdown = resetCountdown {
+                        Text(countdown)
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if let clock = resetClock {
+                            Text(clock)
+                                .font(.system(size: 9.5).monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                    } else {
+                        Text(displayPercent.map { $0 >= 99.5 ? "满额可用" : "周期进行中" } ?? "待同步")
+                            .font(.system(size: 10))
                             .foregroundStyle(.tertiary)
                     }
-                } else {
-                    Text("未提供重置时间")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
                 }
+                .frame(minHeight: 25, alignment: .top)
             }
 
             CycleBudgetMiniPill(prefix: nil, cycle: cycleUsage, accent: accent, action: onEditCycle)
@@ -1426,8 +1668,12 @@ private struct QuotaRingCard: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                .strokeBorder(
+                    isEstimated ? Color.mint.opacity(0.28) : Color.primary.opacity(0.08),
+                    lineWidth: isEstimated ? 0.7 : 0.5
+                )
         )
+        .help(tooltipText ?? "")
     }
 
     private var ringColors: [Color] {
@@ -1445,6 +1691,8 @@ private struct AGYGroupRingCard: View {
     var badge: String? = nil
     let fiveHour: AntigravityQuotaGroup.Bucket?
     let weekly: AntigravityQuotaGroup.Bucket?
+    var fiveProjection: QuotaWindowProjection? = nil
+    var weekProjection: QuotaWindowProjection? = nil
     var fiveNote: String? = nil
     var weekNote: String? = nil
     let now: Date
@@ -1480,6 +1728,16 @@ private struct AGYGroupRingCard: View {
                         note: fiveNote,
                         isDisabled: pausedByWeekly
                     )
+                } else if let proj = fiveProjection, let pct = proj.effectiveRemainingPercent {
+                    miniRingBlock(
+                        label: "5 小时",
+                        percent: pct,
+                        countdown: proj.badgeText ?? "推算已重置",
+                        note: fiveNote,
+                        isDisabled: false,
+                        isEstimated: true,
+                        tooltip: proj.detailExplanation
+                    )
                 }
                 if let week = weekly, let pct = week.remainingPercent {
                     miniRingBlock(
@@ -1490,6 +1748,16 @@ private struct AGYGroupRingCard: View {
                             : week.resetsAt.map { QuotaFormatters.countdown(until: $0, now: now) + "后" },
                         note: weekNote,
                         isDisabled: !week.isActive
+                    )
+                } else if let proj = weekProjection, let pct = proj.effectiveRemainingPercent {
+                    miniRingBlock(
+                        label: "每周",
+                        percent: pct,
+                        countdown: proj.badgeText ?? "推算已重置",
+                        note: weekNote,
+                        isDisabled: false,
+                        isEstimated: true,
+                        tooltip: proj.detailExplanation
                     )
                 }
                 Spacer(minLength: 0)
@@ -1512,10 +1780,12 @@ private struct AGYGroupRingCard: View {
         percent: Double,
         countdown: String?,
         note: String? = nil,
-        isDisabled: Bool = false
+        isDisabled: Bool = false,
+        isEstimated: Bool = false,
+        tooltip: String? = nil
     ) -> some View {
-        let color = isDisabled ? Color.primary.opacity(0.26) : healthColor(remaining: percent, fallback: accent)
-        let secondaryColor = isDisabled ? Color.primary.opacity(0.18) : accentSecondary
+        let color = isDisabled ? Color.primary.opacity(0.26) : (isEstimated ? Color.mint : healthColor(remaining: percent, fallback: accent))
+        let secondaryColor = isDisabled ? Color.primary.opacity(0.18) : (isEstimated ? Color.mint.opacity(0.75) : accentSecondary)
         return HStack(spacing: 8) {
             ZStack {
                 Circle()
@@ -1524,11 +1794,13 @@ private struct AGYGroupRingCard: View {
                     .trim(from: 0, to: CGFloat(max(0, min(1, percent / 100))))
                     .stroke(
                         LinearGradient(colors: [color, secondaryColor], startPoint: .topLeading, endPoint: .bottomTrailing),
-                        style: StrokeStyle(lineWidth: 4.5, lineCap: .round)
+                        style: isEstimated
+                            ? StrokeStyle(lineWidth: 4.5, lineCap: .round, dash: [4, 3])
+                            : StrokeStyle(lineWidth: 4.5, lineCap: .round)
                     )
                     .rotationEffect(.degrees(-90))
-                Text(QuotaFormatters.compactPercentNumber(percent))
-                    .font(.system(size: 10.5, weight: .bold, design: .rounded).monospacedDigit())
+                Text("\(isEstimated ? "~" : "")\(QuotaFormatters.compactPercentNumber(percent))")
+                    .font(.system(size: isEstimated ? 9.5 : 10.5, weight: .bold, design: .rounded).monospacedDigit())
                     .foregroundStyle(isDisabled ? .secondary : .primary)
             }
             .frame(width: 38, height: 38)
@@ -1539,7 +1811,7 @@ private struct AGYGroupRingCard: View {
                     .foregroundStyle(.secondary)
                 Text(countdown ?? "活跃")
                     .font(.system(size: 10).monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(isEstimated ? AnyShapeStyle(Color.mint) : AnyShapeStyle(.tertiary))
                     .lineLimit(1)
                 if let note {
                     Text(note)
@@ -1551,6 +1823,7 @@ private struct AGYGroupRingCard: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .help(tooltip ?? "")
     }
 }
 
@@ -1748,9 +2021,14 @@ private struct CycleBudgetEditorView: View {
                 Spacer()
 
                 HStack(spacing: 5) {
-                    Circle().fill(provider.accent).frame(width: 6.5, height: 6.5)
-                    Text("\(provider.title) · 周期额度设置")
-                        .font(.system(size: 12.5, weight: .semibold))
+                    BrandIconView(icon: BrandIcon.forProvider(provider), size: 11.5, onDarkSurface: false)
+                    let acctSuffix: String = {
+                        guard let id = store.effectiveViewingAccountID(for: provider) else { return "" }
+                        return " [\(store.accountShortLabel(id, for: provider))]"
+                    }()
+                    Text("\(provider.title)\(acctSuffix) · 周期额度")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
                 }
 
                 Spacer()
@@ -2160,9 +2438,24 @@ private struct ReminderAlarmEditorView: View {
                     }
 
                     if let notice = store.alarmDeliveryNotice {
-                        Text(notice)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.orange)
+                        HStack(spacing: 6) {
+                            Text(notice)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.orange)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    store.dismissAlarmDeliveryNotice()
+                                }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 16, height: 16)
+                            }
+                            .buttonStyle(.plain)
+                            .help("关闭提示")
+                        }
                     }
                 }
                 .padding(10)
@@ -2326,6 +2619,7 @@ private struct DesktopWidgetConfigView: View {
 
     private var allSelectableOptions: [DesktopWidgetSlotSelection] {
         var list = DesktopWidgetBuiltinSlot.allCases.map { DesktopWidgetSlotSelection.builtin($0) }
+        list.append(contentsOf: store.availableAccountWidgetSlots())
         for harness in store.customHarnesses {
             list.append(.customHarness(id: harness.id))
         }
@@ -2333,6 +2627,36 @@ private struct DesktopWidgetConfigView: View {
             list.append(current)
         }
         return list
+    }
+
+    private var multiAccountCompareSlots: [DesktopWidgetSlotSelection]? {
+        let codexAccts = store.orderedAccounts(for: .codex)
+        let agyAccts = store.orderedAccounts(for: .agy)
+        let claudeAccts = store.orderedAccounts(for: .claude)
+        var picked: [DesktopWidgetSlotSelection] = []
+        if codexAccts.count >= 2 {
+            picked.append(.accountSlot(providerRaw: UsageProvider.codex.rawValue, accountID: codexAccts[0].id, metric: .weekly))
+            picked.append(.accountSlot(providerRaw: UsageProvider.codex.rawValue, accountID: codexAccts[1].id, metric: .weekly))
+        }
+        if agyAccts.count >= 2 {
+            picked.append(.accountSlot(providerRaw: UsageProvider.agy.rawValue, accountID: agyAccts[0].id, metric: .weekly))
+            picked.append(.accountSlot(providerRaw: UsageProvider.agy.rawValue, accountID: agyAccts[1].id, metric: .weekly))
+        }
+        if picked.count < 4, claudeAccts.count >= 2 {
+            picked.append(.accountSlot(providerRaw: UsageProvider.claude.rawValue, accountID: claudeAccts[0].id, metric: .weekly))
+            picked.append(.accountSlot(providerRaw: UsageProvider.claude.rawValue, accountID: claudeAccts[1].id, metric: .weekly))
+        }
+        guard !picked.isEmpty else { return nil }
+        if picked.count == 2 {
+            if codexAccts.count >= 2 {
+                picked.append(.builtin(.agyWeekly))
+                picked.append(.builtin(.claudeWeekly))
+            } else {
+                picked.append(.builtin(.codexWeekly))
+                picked.append(.builtin(.claudeWeekly))
+            }
+        }
+        return Array(picked.prefix(4))
     }
 
     var body: some View {
@@ -2398,7 +2722,7 @@ private struct DesktopWidgetConfigView: View {
                         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
                 )
 
-                // Live 2x2 Clickable Preview
+                // Clickable 2×2 interactive preview
                 VStack(spacing: 6) {
                     HStack(spacing: 6) {
                         previewCell(index: 0, label: "左上")
@@ -2419,16 +2743,21 @@ private struct DesktopWidgetConfigView: View {
                         .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6)
                 )
 
-                // Quick Layout Presets
                 HStack(spacing: 5) {
                     presetChip("默认三模型") {
                         store.resetDesktopWidgetSlots()
                     }
-                    presetChip("双模型(周+5h)") {
-                        store.desktopWidgetSlots = [
-                            .builtin(.codexWeekly), .builtin(.codex5h),
-                            .builtin(.claudeWeekly), .builtin(.claude5h),
-                        ]
+                    if let compareSlots = multiAccountCompareSlots {
+                        presetChip("双号对比") {
+                            store.desktopWidgetSlots = compareSlots
+                        }
+                    } else {
+                        presetChip("双模型(周+5h)") {
+                            store.desktopWidgetSlots = [
+                                .builtin(.codexWeekly), .builtin(.codex5h),
+                                .builtin(.claudeWeekly), .builtin(.claude5h),
+                            ]
+                        }
                     }
                     presetChip("额度+周期花费") {
                         store.desktopWidgetSlots = [
@@ -2444,7 +2773,7 @@ private struct DesktopWidgetConfigView: View {
                     }
                 }
 
-                // 4 Slot Pickers
+                // 4 Slot Pickers (highlights currently selected slot in preview)
                 VStack(spacing: 7) {
                     ForEach(0..<4, id: \.self) { index in
                         let current = index < store.desktopWidgetSlots.count
@@ -2589,6 +2918,8 @@ private struct DesktopWidgetConfigView: View {
                 return BrandIcon.match(id: harness.id, name: harness.name)
             }
             return BrandIcon.match(id: id, name: id)
+        case let .accountSlot(providerRaw, _, _):
+            return UsageProvider(rawValue: providerRaw).map { BrandIcon.forProvider($0) }
         }
     }
 

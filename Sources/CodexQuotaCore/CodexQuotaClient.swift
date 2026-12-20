@@ -18,7 +18,8 @@ public actor CodexQuotaClient {
     public func fetch() async throws -> QuotaSnapshot {
         try Task.checkCancellation()
         let auth = Self.readAuth()
-        let accountIdentifier = auth?.tokens?.accountIdentifier
+        let identity = auth?.tokens?.accountIdentity()
+        let accountIdentifier = identity?.id ?? auth?.tokens?.accountIdentifier
         var accountAPIError: Error?
 
         if preferAccountAPI, let accountIdentifier,
@@ -31,10 +32,13 @@ public actor CodexQuotaClient {
                     timeoutSeconds: timeoutSeconds
                 )
                 guard status == 200 else { throw QuotaError.server("Codex 账户额度查询 HTTP \(status)") }
-                guard Self.readAuth()?.tokens?.accountIdentifier == accountIdentifier else {
+                let latestAccountID = Self.readAuth()?.tokens?.accountIdentity()?.id
+                guard latestAccountID == accountIdentifier else {
                     throw QuotaError.server("Codex 账号已切换")
                 }
-                return try QuotaSnapshot.decodeAccountUsage(from: data, accountIdentifier: accountIdentifier)
+                return try QuotaSnapshot
+                    .decodeAccountUsage(from: data, accountIdentifier: accountIdentifier)
+                    .withAccountIdentity(identity)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -50,7 +54,13 @@ public actor CodexQuotaClient {
         guard let codexURL else {
             throw accountAPIError ?? QuotaError.codexNotFound
         }
-        return try await fetchViaAppServer(codexURL: codexURL, accountIdentifier: accountIdentifier)
+        let snapshot = try await fetchViaAppServer(codexURL: codexURL, accountIdentifier: accountIdentifier)
+        if let accountIdentifier,
+           let latestAccountID = Self.readAuth()?.tokens?.accountIdentity()?.id,
+           latestAccountID != accountIdentifier {
+            throw QuotaError.server("Codex 账号已切换")
+        }
+        return snapshot.withAccountIdentity(identity)
     }
 
     private func fetchViaAppServer(codexURL: URL, accountIdentifier: String?) async throws -> QuotaSnapshot {
@@ -106,27 +116,131 @@ public actor CodexQuotaClient {
     }
 
     /// Instant, zero-network fallback and baseline reader using `~/.codex/sessions/YYYY/MM/DD/*.jsonl`.
-    /// Inspects only the newest session files' tails (up to 256 KB each).
-    public static func readLocalSessionSnapshot(codexHome: URL? = nil, maxAge: TimeInterval = 7 * 24 * 60 * 60) -> QuotaSnapshot? {
+    /// Inspects recent session files' headers (`session_meta.creator_account_id`) and tails (up to 256 KB each)
+    /// so a switched Codex account never inherits the previous account's local quota reading.
+    public static func readLocalSessionSnapshot(
+        codexHome: URL? = nil,
+        maxAge: TimeInterval = 7 * 24 * 60 * 60,
+        expectedAccountID: String? = nil
+    ) -> QuotaSnapshot? {
         let home = codexHome ?? defaultCodexHome()
         let sessionsRoot = home.appendingPathComponent("sessions", isDirectory: true)
-        let recentFiles = newestSessionFiles(in: sessionsRoot, limit: 5, maxAge: maxAge)
+        let authIdentity = readAuth(codexHome: home)?.tokens?.accountIdentity()
+        let targetAccountID = expectedAccountID ?? authIdentity?.id
+        let recentFiles = newestSessionFiles(in: sessionsRoot, limit: 18, maxAge: maxAge)
         guard !recentFiles.isEmpty else { return nil }
-        let accountIdentifier = readAuth(codexHome: home)?.tokens?.accountIdentifier
 
         var best: QuotaSnapshot?
         for file in recentFiles {
-            if let snapshot = parseLatestRateLimits(from: file, accountIdentifier: accountIdentifier) {
-                if best == nil || snapshot.observedAt > best!.observedAt {
-                    best = snapshot
+            let fileAccountID = readSessionCreatorAccountID(from: file)
+            if let targetAccountID {
+                if let fileAccountID {
+                    if fileAccountID != targetAccountID { continue }
+                } else if targetAccountID != authIdentity?.id {
+                    // Never leak unattributed sessions (e.g. codex_exec without creator_account_id) into a non-active account.
+                    continue
+                }
+            }
+            let effectiveAccountID = fileAccountID ?? targetAccountID
+            if let snapshot = parseLatestRateLimits(from: file, accountIdentifier: effectiveAccountID) {
+                let decorated = (effectiveAccountID == authIdentity?.id)
+                    ? snapshot.withAccountIdentity(authIdentity)
+                    : snapshot
+                if best == nil || decorated.observedAt > best!.observedAt {
+                    best = decorated
                 }
             }
         }
         return best
     }
 
+    /// Reads the freshest local session rate-limit snapshot grouped by each session's `creator_account_id`.
+    /// Never mixes quota snapshots across different Codex accounts.
+    public static func readLatestLocalSnapshotsByAccount(
+        codexHome: URL? = nil,
+        maxAge: TimeInterval = 30 * 24 * 60 * 60,
+        targetAccountIDs: Set<String> = []
+    ) -> [String: QuotaSnapshot] {
+        let home = codexHome ?? defaultCodexHome()
+        let sessionsRoot = home.appendingPathComponent("sessions", isDirectory: true)
+        let authIdentity = readAuth(codexHome: home)?.tokens?.accountIdentity()
+        let maxDays = max(14, Int(ceil(maxAge / 86_400.0)))
+        let recentFiles = newestSessionFiles(in: sessionsRoot, limit: 240, maxAge: maxAge, maxDays: maxDays)
+        var byAccount: [String: QuotaSnapshot] = [:]
+        var checkedFiles = 0
+        for file in recentFiles {
+            checkedFiles += 1
+            guard let accountID = readSessionCreatorAccountID(from: file) ?? authIdentity?.id,
+                  !accountID.isEmpty else { continue }
+            // Files are newest-first; once we already have a valid snapshot for an account, skip older tails.
+            if byAccount[accountID] != nil {
+                if checkedFiles >= 36 && (targetAccountIDs.isEmpty || targetAccountIDs.isSubset(of: Set(byAccount.keys))) {
+                    break
+                }
+                continue
+            }
+            guard let raw = parseLatestRateLimits(from: file, accountIdentifier: accountID) else { continue }
+            let decorated = (accountID == authIdentity?.id) ? raw.withAccountIdentity(authIdentity) : raw
+            byAccount[accountID] = decorated
+            if checkedFiles >= 36 && !targetAccountIDs.isEmpty && targetAccountIDs.isSubset(of: Set(byAccount.keys)) {
+                break
+            }
+        }
+        return byAccount
+    }
+
     public static func currentAccountIdentifier(codexHome: URL? = nil) -> String? {
         readAuth(codexHome: codexHome)?.tokens?.accountIdentifier
+    }
+
+    /// Reads non-secret Codex account identity (`account_id`, JWT `email`, `name`, `planType`) from `~/.codex/auth.json`.
+    public static func currentAccountIdentity(codexHome: URL? = nil) -> AccountIdentity? {
+        readAuth(codexHome: codexHome)?.tokens?.accountIdentity()
+    }
+
+    /// Reads `payload.creator_account_id` from the first line (`session_meta`) of a Codex session JSONL file.
+    /// Real Codex Desktop `session_meta` lines are often 25–30 KB (due to `base_instructions`), while
+    /// `creator_account_id` appears in the first few hundred bytes — scan the head directly first.
+    public static func readSessionCreatorAccountID(from fileURL: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: 4096), !head.isEmpty else { return nil }
+        let firstLineData: Data
+        if let nl = head.firstIndex(of: 0x0A) {
+            firstLineData = head[..<nl]
+        } else {
+            firstLineData = head
+        }
+        guard let headText = String(data: firstLineData, encoding: .utf8),
+              headText.contains("\"session_meta\"") else {
+            return nil
+        }
+        if let matchRange = headText.range(
+            of: #""creator_account_id"\s*:\s*"([^"]+)""#,
+            options: .regularExpression
+        ) {
+            let matched = String(headText[matchRange])
+            if let colon = matched.firstIndex(of: ":") {
+                let valuePart = matched[matched.index(after: colon)...]
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"")))
+                if !valuePart.isEmpty { return valuePart }
+            }
+        }
+        // Fallback if creator_account_id sits beyond byte 4096.
+        if firstLineData.count == 4096 {
+            try? handle.seek(toOffset: 0)
+            if let fullHead = try? handle.read(upToCount: 65_536) {
+                let lineData = fullHead.firstIndex(of: 0x0A).map { fullHead[..<$0] } ?? fullHead
+                if let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                   obj["type"] as? String == "session_meta",
+                   let payload = obj["payload"] as? [String: Any],
+                   let raw = (payload["creator_account_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !raw.isEmpty {
+                    return raw
+                }
+            }
+        }
+        return nil
     }
 
     private static func defaultCodexHome() -> URL {
@@ -136,7 +250,7 @@ public actor CodexQuotaClient {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
     }
 
-    private static func newestSessionFiles(in root: URL, limit: Int, maxAge: TimeInterval) -> [URL] {
+    private static func newestSessionFiles(in root: URL, limit: Int, maxAge: TimeInterval, maxDays: Int = 14) -> [URL] {
         // Sessions are organized as YYYY/MM/DD/*.jsonl; walk the most recent day folders first.
         let fm = FileManager.default
         let cutoff = Date().addingTimeInterval(-maxAge).timeIntervalSince1970
@@ -153,18 +267,18 @@ public actor CodexQuotaClient {
                 .sorted { $0.lastPathComponent > $1.lastPathComponent }
         }
 
-        // Fast path: check top 14 calendar-day buckets (reverse chronological).
+        // Fast path: check top calendar-day buckets (reverse chronological).
         var inspectedDays = 0
         for yearDir in sortedSubdirs(root).prefix(2) {
             for monthDir in sortedSubdirs(yearDir) {
                 for dayDir in sortedSubdirs(monthDir) {
                     inspectedDays += 1
                     collectRecentJSONL(in: dayDir, cutoff: cutoff, into: &candidates)
-                    if inspectedDays >= 14 && candidates.count >= limit { break }
+                    if inspectedDays >= maxDays && candidates.count >= limit { break }
                 }
-                if inspectedDays >= 14 && candidates.count >= limit { break }
+                if inspectedDays >= maxDays && candidates.count >= limit { break }
             }
-            if inspectedDays >= 14 && candidates.count >= limit { break }
+            if inspectedDays >= maxDays && candidates.count >= limit { break }
         }
 
         // Also check flat JSONL files directly under sessionsRoot if any exist (e.g. unit tests).
@@ -291,6 +405,7 @@ private struct AuthFile: Decodable {
     struct Tokens: Decodable {
         let accountId: String?
         let accessToken: String?
+        let idToken: String?
 
         var accountIdentifier: String? {
             guard let identifier = accountId?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -298,9 +413,55 @@ private struct AuthFile: Decodable {
             return identifier
         }
 
+        func accountIdentity(observedAt: Date = Date()) -> AccountIdentity? {
+            let idClaims = Self.decodeJWTPayload(idToken)
+            let accessClaims = Self.decodeJWTPayload(accessToken)
+            let idAuth = idClaims?["https://api.openai.com/auth"] as? [String: Any]
+            let accessAuth = accessClaims?["https://api.openai.com/auth"] as? [String: Any]
+            let idProfile = idClaims?["https://api.openai.com/profile"] as? [String: Any]
+            let accessProfile = accessClaims?["https://api.openai.com/profile"] as? [String: Any]
+
+            let resolvedID = accountIdentifier
+                ?? (accessAuth?["chatgpt_account_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? (idAuth?["chatgpt_account_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let id = resolvedID, !id.isEmpty else { return nil }
+
+            let email = (idClaims?["email"] as? String)
+                ?? (idProfile?["email"] as? String)
+                ?? (accessClaims?["email"] as? String)
+                ?? (accessProfile?["email"] as? String)
+            let name = (idClaims?["name"] as? String)
+                ?? (idProfile?["name"] as? String)
+                ?? (accessClaims?["name"] as? String)
+                ?? (accessProfile?["name"] as? String)
+            let plan = (accessAuth?["chatgpt_plan_type"] as? String)
+                ?? (idAuth?["chatgpt_plan_type"] as? String)
+            return AccountIdentity(
+                id: id,
+                email: email,
+                displayName: name,
+                planType: plan,
+                observedAt: observedAt
+            )
+        }
+
+        private static func decodeJWTPayload(_ jwt: String?) -> [String: Any]? {
+            guard let jwt, !jwt.isEmpty else { return nil }
+            let parts = jwt.split(separator: ".")
+            guard parts.count >= 2 else { return nil }
+            var b64 = String(parts[1])
+                .replacingOccurrences(of: "-", with: "+")
+                .replacingOccurrences(of: "_", with: "/")
+            let rem = b64.count % 4
+            if rem > 0 { b64.append(String(repeating: "=", count: 4 - rem)) }
+            guard let data = Data(base64Encoded: b64) else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+
         enum CodingKeys: String, CodingKey {
             case accountId = "account_id"
             case accessToken = "access_token"
+            case idToken = "id_token"
         }
     }
 }

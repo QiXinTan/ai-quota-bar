@@ -685,6 +685,12 @@ enum LocalDashboardHTML {
   const state = {
     tab: ['overview', 'codex', 'claude', 'agy', 'harnesses'].includes(initialTabParam) ? initialTabParam : 'overview',
     range: ['currentCycle', 'day', 'week', 'month', 'all'].includes(qs.get('range')) ? qs.get('range') : 'currentCycle',
+    costScope: ['currentAccount', 'allAccounts'].includes(qs.get('scope')) ? qs.get('scope') : 'currentAccount',
+    selectedAccounts: {
+      codex: qs.get('codexAccount') || '',
+      claude: qs.get('claudeAccount') || '',
+      agy: qs.get('agyAccount') || '',
+    },
     data: null,
     loading: false,
     hoveredBucket: null,
@@ -883,9 +889,18 @@ enum LocalDashboardHTML {
     document.getElementById('refreshIcon').classList.add('spin');
     document.getElementById('statusText').textContent = '正在扫描本机日志…';
     try {
-      const res = await fetch(`/api/overview?range=${encodeURIComponent(state.range)}&force=${force ? '1' : '0'}`);
+      const params = new URLSearchParams({
+        range: state.range,
+        force: force ? '1' : '0',
+        scope: state.costScope,
+      });
+      if (state.selectedAccounts.codex) params.set('codexAccount', state.selectedAccounts.codex);
+      if (state.selectedAccounts.claude) params.set('claudeAccount', state.selectedAccounts.claude);
+      if (state.selectedAccounts.agy) params.set('agyAccount', state.selectedAccounts.agy);
+      const res = await fetch(`/api/overview?${params.toString()}`);
       if (!res.ok) throw new Error('HTTP ' + res.status);
       state.data = await res.json();
+      if (state.data.costScope) state.costScope = state.data.costScope;
       document.getElementById('statusText').textContent = `本地实时 · 更新于 ${fmtShortDate(state.data.generatedAt)}`;
       renderAll();
     } catch (err) {
@@ -1114,7 +1129,11 @@ enum LocalDashboardHTML {
               <div class="provider-sub">${esc(p.subtitle)}</div>
             </div>
           </div>
-          <div style="display:flex;gap:6px;align-items:center;">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end;">
+            ${(p.accounts || []).length > 0 ? (() => {
+              const cur = p.accounts.find(a => a.id === p.viewingAccountId) || p.accounts[0];
+              return cur ? `<span class="pill" title="${esc(cur.fullLabel)}">${cur.isActive ? '● ' : ''}${esc(cur.shortLabel)}${p.accounts.length > 1 ? ` (+${p.accounts.length - 1})` : ''}</span>` : '';
+            })() : ''}
             ${p.plan ? `<span class="pill">${esc(p.plan)}</span>` : ''}
             <span style="font-size:11.5px;color:${p.accent};font-weight:600;">详情 →</span>
           </div>
@@ -1362,6 +1381,27 @@ enum LocalDashboardHTML {
             <button class="icon-btn" id="backOverviewBtn">← 返回总览</button>
           </div>
         </div>
+        ${(p.accounts || []).length > 0 ? `
+          <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span style="font-size:11px;color:var(--text-tertiary);font-weight:600;">账号</span>
+              ${p.accounts.map(a => {
+                const sel = a.id === p.viewingAccountId;
+                return `<button class="icon-btn" data-select-account="${esc(a.id)}" title="${esc(a.fullLabel)}" style="height:28px;padding:0 10px;font-size:11.5px;gap:6px;${sel ? `border-color:${p.accent};color:${p.accent};background:${p.accent}1a;` : ''}">
+                  <span style="width:6px;height:6px;border-radius:50%;background:${a.isActive ? '#22c55e' : 'var(--text-tertiary)'};display:inline-block;"></span>
+                  <span>${esc(a.shortLabel)}</span>
+                  ${a.surfaceBadge ? `<span style="font-size:10px;opacity:0.85;">[${esc(a.surfaceBadge)}]</span>` : ''}
+                  ${p.accounts.length > 1 && a.headlinePercent != null ? `<strong class="mono">${a.isEstimated ? '~' : ''}${fmtPct(a.headlinePercent)}</strong>` : ''}
+                </button>`;
+              }).join('')}
+            </div>
+            ${p.accounts.length > 1 ? (state.range === 'currentCycle'
+              ? `<span class="pill" style="font-size:11px;color:${p.accent};border-color:${p.accent}55;">当前周期严格按单号统计</span>`
+              : `<div style="display:flex;gap:4px;align-items:center;">
+                  <button class="icon-btn" data-cost-scope="currentAccount" style="height:26px;padding:0 9px;font-size:11px;${state.costScope === 'currentAccount' ? `border-color:${p.accent};color:${p.accent};background:${p.accent}1a;` : ''}">当前号消费</button>
+                  <button class="icon-btn" data-cost-scope="allAccounts" style="height:26px;padding:0 9px;font-size:11px;${state.costScope === 'allAccounts' ? `border-color:${p.accent};color:${p.accent};background:${p.accent}1a;` : ''}">全部账号汇总</button>
+                </div>`) : ''}
+          </div>` : ''}
         ${p.error ? `<div style="margin-top:10px;font-size:12px;color:#fb923c;">状态提示：${esc(p.error)}</div>` : ''}
       </section>
 
@@ -1675,15 +1715,22 @@ enum LocalDashboardHTML {
     const startText = win?.cycleStart
       ? (win.isCustomStart ? `起算 ${fmtShortDate(win.cycleStart)}（自定义）` : `起算 ${fmtShortDate(win.cycleStart)}`)
       : '等待同步';
+    const pillText = win?.isEstimated
+      ? (win.projectionBadge || '推算已重置')
+      : fmtCountdown(win?.resetsAt);
+    const pillStyle = win?.isEstimated
+      ? 'border-color:rgba(52,211,153,0.45);color:#34d399;background:rgba(52,211,153,0.12);'
+      : '';
     return `
-      <div class="card">
+      <div class="card" title="${esc(win?.projectionDetail || '')}">
         <div style="display:flex;align-items:center;gap:18px;">
           ${renderRingSVG(win?.remaining, a, b, 78, 7)}
           <div style="flex:1;min-width:0;">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
               <div style="font-size:15px;font-weight:700;">${esc(title)}</div>
-              <span class="pill mono">${fmtCountdown(win?.resetsAt)}</span>
+              <span class="pill mono" style="${pillStyle}">${esc(pillText)}</span>
             </div>
+            ${win?.projectionNote ? `<div style="font-size:11.5px;color:#34d399;margin-top:6px;">${esc(win.projectionNote)}</div>` : ''}
             <div class="mono" style="font-size:12.5px;color:var(--text-secondary);margin-top:8px;">
               周期已用 <strong style="color:var(--text-primary)">${fmtUSD(win?.cycleUsedUSD || 0)}</strong>
               ${win?.cycleMaxUSD ? ` / ${win.isMaxEstimated ? '推算上限 ' : '预算上限 '}<strong style="color:var(--text-primary)">${fmtUSD(win.cycleMaxUSD)}</strong>` : ''}
@@ -1705,6 +1752,23 @@ enum LocalDashboardHTML {
         if (!r.ok) showToast('旧版 codex-usage 服务未运行');
       };
     }
+
+    document.querySelectorAll('[data-select-account]').forEach(btn => {
+      btn.onclick = () => {
+        const aid = btn.dataset.selectAccount || '';
+        if (state.selectedAccounts[p.id] === aid && p.viewingAccountId === aid) return;
+        state.selectedAccounts[p.id] = aid;
+        fetchOverview(false);
+      };
+    });
+    document.querySelectorAll('[data-cost-scope]').forEach(btn => {
+      btn.onclick = () => {
+        const nextScope = btn.dataset.costScope || 'currentAccount';
+        if (state.costScope === nextScope) return;
+        state.costScope = nextScope;
+        fetchOverview(false);
+      };
+    });
 
     const u = p.usage || {};
     const chart = document.getElementById('pBarChart');

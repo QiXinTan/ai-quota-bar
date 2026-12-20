@@ -29,39 +29,176 @@ enum ClaudeSessionReader {
     }
 
     private struct DesktopAccount: Decodable {
+        struct SideSessions: Decodable {
+            let accountUuid: UUID?
+        }
+        struct SSHTransportFlag: Decodable {
+            let accountUuid: UUID?
+            let orgUuid: String?
+        }
         let lastKnownAccountUuid: UUID?
+        let lastActiveOrgUuid: String?
+        let bootSideSessions: SideSessions?
+        let sshTransportFlagLastAnswer: SSHTransportFlag?
+
+        var resolvedAccountUUID: UUID? {
+            lastKnownAccountUuid ?? bootSideSessions?.accountUuid ?? sshTransportFlagLastAnswer?.accountUuid
+        }
+
+        var resolvedOrganizationUUID: String? {
+            let raw = lastActiveOrgUuid ?? sshTransportFlagLastAnswer?.orgUuid
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  UUID(uuidString: trimmed) != nil else { return nil }
+            return trimmed.lowercased()
+        }
     }
 
     private struct CodeAccount: Decodable {
         struct Profile: Decodable {
             let accountUuid: UUID?
             let organizationUuid: String?
+            let emailAddress: String?
+            let displayName: String?
+            let planDisplayName: String?
         }
         let oauthAccount: Profile?
+    }
+
+    static func currentAccountIdentity(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> AccountIdentity? {
+        let decoder = JSONDecoder()
+        let desktopConfig = home.appendingPathComponent("Library/Application Support/Claude/config.json")
+        let desktop = (try? Data(contentsOf: desktopConfig)).flatMap { try? decoder.decode(DesktopAccount.self, from: $0) }
+        let codeURL = home.appendingPathComponent(".claude.json")
+        let codeProfile = (try? Data(contentsOf: codeURL))
+            .flatMap { try? decoder.decode(CodeAccount.self, from: $0) }?
+            .oauthAccount
+
+        // Claude quota is read from Claude Desktop, so Desktop's active account takes priority over ~/.claude.json.
+        // Only enrich with ~/.claude.json email/displayName/plan when accountUuid or organizationUuid matches Desktop.
+        if let desktop {
+            let desktopAccountID = desktop.resolvedAccountUUID?.uuidString.lowercased()
+            let desktopOrgID = desktop.resolvedOrganizationUUID
+            if desktopAccountID != nil || desktopOrgID != nil {
+                let codeAccountID = codeProfile?.accountUuid?.uuidString.lowercased()
+                let codeOrgID = codeProfile?.organizationUuid?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let matchesCode = (desktopAccountID != nil && codeAccountID == desktopAccountID)
+                    || (desktopOrgID != nil && codeOrgID == desktopOrgID)
+                let resolvedID = desktopAccountID ?? (matchesCode ? codeAccountID : nil) ?? desktopOrgID
+                if let resolvedID, !resolvedID.isEmpty {
+                    return AccountIdentity(
+                        id: resolvedID,
+                        email: matchesCode ? codeProfile?.emailAddress : nil,
+                        displayName: matchesCode ? codeProfile?.displayName : nil,
+                        planType: matchesCode ? codeProfile?.planDisplayName : nil
+                    )
+                }
+            }
+        }
+
+        if let profile = codeProfile {
+            let id = profile.accountUuid?.uuidString.lowercased()
+                ?? profile.organizationUuid?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                ?? profile.emailAddress?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let id, !id.isEmpty {
+                return AccountIdentity(
+                    id: id,
+                    email: profile.emailAddress,
+                    displayName: profile.displayName,
+                    planType: profile.planDisplayName
+                )
+            }
+        }
+        return nil
+    }
+
+    /// Resolves non-secret account identity strictly matching a specific Claude Desktop `organization` UUID
+    /// (from Desktop Cookies or Desktop cache). Never stamps a switched Desktop account with a mismatched `~/.claude.json` profile.
+    static func accountIdentity(
+        forOrganization organization: String,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> AccountIdentity {
+        let normOrg = organization.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let decoder = JSONDecoder()
+        let desktopConfig = home.appendingPathComponent("Library/Application Support/Claude/config.json")
+        let desktop = (try? Data(contentsOf: desktopConfig)).flatMap { try? decoder.decode(DesktopAccount.self, from: $0) }
+        let codeURL = home.appendingPathComponent(".claude.json")
+        let codeProfile = (try? Data(contentsOf: codeURL))
+            .flatMap { try? decoder.decode(CodeAccount.self, from: $0) }?
+            .oauthAccount
+
+        let codeOrgID = codeProfile?.organizationUuid?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let codeProfile, codeOrgID == normOrg {
+            let id = codeProfile.accountUuid?.uuidString.lowercased()
+                ?? (desktop?.resolvedOrganizationUUID == normOrg ? desktop?.resolvedAccountUUID?.uuidString.lowercased() : nil)
+                ?? normOrg
+            return AccountIdentity(
+                id: id,
+                email: codeProfile.emailAddress,
+                displayName: codeProfile.displayName,
+                planType: codeProfile.planDisplayName
+            )
+        }
+
+        if let desktop, desktop.resolvedOrganizationUUID == normOrg,
+           let desktopAccountUUID = desktop.resolvedAccountUUID {
+            let matchesCodeAccount = codeProfile?.accountUuid == desktopAccountUUID
+            return AccountIdentity(
+                id: desktopAccountUUID.uuidString.lowercased(),
+                email: matchesCodeAccount ? codeProfile?.emailAddress : nil,
+                displayName: matchesCodeAccount ? codeProfile?.displayName : nil,
+                planType: matchesCodeAccount ? codeProfile?.planDisplayName : nil
+            )
+        }
+
+        return AccountIdentity(id: normOrg)
+    }
+
+    /// Resolves the active Claude Desktop organization UUID from Desktop `config.json` (preferring `lastActiveOrgUuid`),
+    /// falling back to `~/.claude.json` only when `accountUuid` matches Desktop's `lastKnownAccountUuid`.
+    static func resolveDesktopOrganizationUUID(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
+        let decoder = JSONDecoder()
+        let desktopConfig = home.appendingPathComponent("Library/Application Support/Claude/config.json")
+        guard let desktopData = try? Data(contentsOf: desktopConfig),
+              let desktop = try? decoder.decode(DesktopAccount.self, from: desktopData) else {
+            return nil
+        }
+        if let directOrg = desktop.resolvedOrganizationUUID {
+            return directOrg
+        }
+        let codeURL = home.appendingPathComponent(".claude.json")
+        guard let account = desktop.resolvedAccountUUID,
+              let codeData = try? Data(contentsOf: codeURL),
+              let code = try? decoder.decode(CodeAccount.self, from: codeData),
+              account == code.oauthAccount?.accountUuid,
+              let organization = code.oauthAccount?.organizationUuid?.trimmingCharacters(in: .whitespacesAndNewlines),
+              UUID(uuidString: organization) != nil else {
+            return nil
+        }
+        return organization.lowercased()
     }
 
     static func readCachedUsage(
         notOlderThan: Date?,
         freshness: TimeInterval = ClaudeDesktopUsageCache.freshness,
-        allowInactiveDesktop: Bool = false
+        allowInactiveDesktop: Bool = false,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws -> ClaudeDesktopUsageSnapshot? {
-        // Like Codenotch, use non-secret account metadata to find the Desktop cache.
-        let decoder = JSONDecoder()
-        let desktop = try decoder.decode(DesktopAccount.self, from: Data(contentsOf: desktopHome.appendingPathComponent("config.json")))
-        let code = try decoder.decode(CodeAccount.self, from: Data(contentsOf: FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".claude.json")))
-        guard let account = desktop.lastKnownAccountUuid, account == code.oauthAccount?.accountUuid,
-              let organization = code.oauthAccount?.organizationUuid, UUID(uuidString: organization) != nil else { return nil }
+        // Like Codenotch, use non-secret Desktop metadata to find the Desktop cache without requiring ~/.claude.json to match.
+        guard let organization = resolveDesktopOrganizationUUID(home: home) else { return nil }
         let endpoint = ClaudeDesktopUsageClient.usageEndpoint(for: organization)
+        let identity = accountIdentity(forOrganization: organization, home: home)
+        let cache = ClaudeDesktopUsageCache(
+            directory: home.appendingPathComponent("Library/Application Support/Claude/Cache/Cache_Data", isDirectory: true)
+        )
         if allowInactiveDesktop && NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop").isEmpty {
-            return ClaudeDesktopUsageCache().read(
+            return cache.read(
                 endpoint: endpoint, accountSince: .distantPast, notOlderThan: notOlderThan, freshness: freshness
-            )
+            )?.withAccountIdentity(identity)
         }
         let (pid, cookies) = try readCookies(includeValues: false)
         let revisions = cookies.mapValues(\.revision)
         let changedAt = Date(timeIntervalSince1970: Double(revisions.values.max() ?? 0) / 1_000_000 - 11_644_473_600)
-        let reading = ClaudeDesktopUsageCache().read(
+        let reading = cache.read(
             endpoint: endpoint,
             accountSince: changedAt,
             notOlderThan: notOlderThan,
@@ -70,7 +207,7 @@ enum ClaudeSessionReader {
         guard let reading, reading.observedAt.addingTimeInterval(2) >= changedAt else { return nil }
         let (activePID, current) = try readCookies(includeValues: false)
         guard pid == activePID, current.mapValues(\.revision) == revisions else { return nil }
-        return reading
+        return reading.withAccountIdentity(identity)
     }
 
     static func read(allowKeychainInteraction: Bool) throws -> ClaudeSessionCredentials {

@@ -35,6 +35,36 @@ public struct ClaudeDesktopUsageSnapshot: Codable, Equatable, Sendable {
     public let observedAt: Date
     public let source: Source
     public let extraUsage: ExtraUsage?
+    public let accountIdentifier: String?
+    public let accountEmail: String?
+
+    public init(
+        windows: [ClaudeUsageWindow],
+        observedAt: Date,
+        source: Source,
+        extraUsage: ExtraUsage?,
+        accountIdentifier: String? = nil,
+        accountEmail: String? = nil
+    ) {
+        self.windows = windows
+        self.observedAt = observedAt
+        self.source = source
+        self.extraUsage = extraUsage
+        self.accountIdentifier = accountIdentifier
+        self.accountEmail = accountEmail
+    }
+
+    public func withAccountIdentity(_ identity: AccountIdentity?) -> Self {
+        guard let identity else { return self }
+        return Self(
+            windows: windows,
+            observedAt: observedAt,
+            source: source,
+            extraUsage: extraUsage,
+            accountIdentifier: accountIdentifier ?? identity.id,
+            accountEmail: accountEmail ?? identity.email
+        )
+    }
 
     public struct ExtraUsage: Codable, Equatable, Sendable {
         public let enabled: Bool

@@ -5,6 +5,25 @@ public actor ClaudeDesktopUsageClient {
 
     public init() {}
 
+    public static func currentAccountIdentity(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> AccountIdentity? {
+        ClaudeSessionReader.currentAccountIdentity(home: home)
+    }
+
+    public static func accountIdentity(
+        forOrganization organization: String,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> AccountIdentity {
+        ClaudeSessionReader.accountIdentity(forOrganization: organization, home: home)
+    }
+
+    public static func resolveDesktopOrganizationUUID(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> String? {
+        ClaudeSessionReader.resolveDesktopOrganizationUUID(home: home)
+    }
+
     public func fetch(
         preferCache: Bool = true,
         notOlderThan: Date? = nil,
@@ -32,6 +51,7 @@ public actor ClaudeDesktopUsageClient {
         try Task.checkCancellation()
         authorizedSession = credentials
         let endpoint = Self.usageEndpoint(for: credentials.organization)
+        let resolvedIdentity = ClaudeSessionReader.accountIdentity(forOrganization: credentials.organization)
         if preferCache && !allowKeychainInteraction {
             let cached = await Task.detached(priority: .utility) {
                 ClaudeDesktopUsageCache().read(
@@ -43,7 +63,7 @@ public actor ClaudeDesktopUsageClient {
             }.value
             if let cached {
                 try await Self.confirmSession(credentials)
-                return cached
+                return cached.withAccountIdentity(resolvedIdentity)
             }
         }
 
@@ -71,7 +91,7 @@ public actor ClaudeDesktopUsageClient {
             throw ClaudeDesktopUsageError.invalidResponse
         }
         try await Self.confirmSession(credentials)
-        return snapshot
+        return snapshot.withAccountIdentity(resolvedIdentity)
     }
 
     private static func confirmSession(_ credentials: ClaudeSessionCredentials) async throws {

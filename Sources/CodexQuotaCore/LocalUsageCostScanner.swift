@@ -361,11 +361,14 @@ public actor LocalUsageCostScanner {
         let cacheWrite5m: Int64
         let cacheWrite1h: Int64
         let output: Int64
+        let inputMultiplier: Double
+        let outputMultiplier: Double
         let precomputedUSD: Double?
         let precomputedPriced: Bool?
         let latencyMs: Int64?
         let firstTokenMs: Int64?
         let isExactTiming: Bool
+        let accountID: String?
 
         init(
             timestamp: TimeInterval,
@@ -375,11 +378,14 @@ public actor LocalUsageCostScanner {
             cacheWrite5m: Int64 = 0,
             cacheWrite1h: Int64 = 0,
             output: Int64,
+            inputMultiplier: Double = 1.0,
+            outputMultiplier: Double = 1.0,
             precomputedUSD: Double? = nil,
             precomputedPriced: Bool? = nil,
             latencyMs: Int64? = nil,
             firstTokenMs: Int64? = nil,
-            isExactTiming: Bool = false
+            isExactTiming: Bool = false,
+            accountID: String? = nil
         ) {
             self.timestamp = timestamp
             self.model = model
@@ -388,11 +394,14 @@ public actor LocalUsageCostScanner {
             self.cacheWrite5m = cacheWrite5m
             self.cacheWrite1h = cacheWrite1h
             self.output = output
+            self.inputMultiplier = inputMultiplier
+            self.outputMultiplier = outputMultiplier
             self.precomputedUSD = precomputedUSD
             self.precomputedPriced = precomputedPriced
             self.latencyMs = latencyMs
             self.firstTokenMs = firstTokenMs
             self.isExactTiming = isExactTiming
+            self.accountID = accountID
         }
     }
 
@@ -406,12 +415,14 @@ public actor LocalUsageCostScanner {
         let provider: CostProvider
         let range: UsageTimeRange
         let customStartEpoch: Int64
+        let accountFilterKey: String
     }
 
     private struct CycleCacheKey: Hashable {
         let provider: CostProvider
         let startBucketEpoch: Int64
         let routedOnly: Bool
+        let accountFilterKey: String
     }
 
     private let homeDirectory: URL
@@ -424,6 +435,128 @@ public actor LocalUsageCostScanner {
         self.homeDirectory = homeDirectory
     }
 
+    /// Discovers distinct Codex `account_id`s from `~/.codex-usage/usage-index.sqlite` and recent session files,
+    /// along with each account's latest observed local activity timestamp.
+    public static func discoverCodexAccountsWithLastActivity(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [String: Date] {
+        var latestByAccount: [String: TimeInterval] = [:]
+        let dbPath = home.appendingPathComponent(".codex-usage/usage-index.sqlite").path
+        if FileManager.default.isReadableFile(atPath: dbPath) {
+            _ = withReadOnlySQLite(at: dbPath, busyTimeoutMs: 300) { db -> Void? in
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(
+                    db,
+                    "SELECT account_id, MAX(timestamp_ms) FROM events WHERE account_id != '' GROUP BY account_id",
+                    -1,
+                    &stmt,
+                    nil
+                ) == SQLITE_OK, let stmt else { return nil }
+                defer { sqlite3_finalize(stmt) }
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    guard let cID = sqlite3_column_text(stmt, 0) else { continue }
+                    let id = String(cString: cID).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !id.isEmpty else { continue }
+                    let ts = Double(sqlite3_column_int64(stmt, 1)) / 1000.0
+                    if ts > 0 {
+                        latestByAccount[id] = max(latestByAccount[id] ?? 0, ts)
+                    }
+                }
+                return ()
+            }
+        }
+        let codexHome: URL
+        if let env = ProcessInfo.processInfo.environment["CODEX_HOME"], !env.isEmpty {
+            codexHome = URL(fileURLWithPath: env, isDirectory: true)
+        } else {
+            codexHome = home.appendingPathComponent(".codex", isDirectory: true)
+        }
+        let sessionsRoot = codexHome.appendingPathComponent("sessions", isDirectory: true)
+        let recent = findRecentCodexFiles(
+            sessionsRoot: sessionsRoot.path,
+            cutoff: Date().addingTimeInterval(-30 * 86_400).timeIntervalSince1970
+        ).sorted { $0.1.mtime > $1.1.mtime }.prefix(40)
+        for (path, stamp) in recent {
+            if let aid = CodexQuotaClient.readSessionCreatorAccountID(from: URL(fileURLWithPath: path)) {
+                latestByAccount[aid] = max(latestByAccount[aid] ?? 0, stamp.mtime)
+            }
+        }
+        var out: [String: Date] = [:]
+        for (id, ts) in latestByAccount where ts > 0 {
+            out[id] = Date(timeIntervalSince1970: ts)
+        }
+        return out
+    }
+
+    /// Discovers distinct Codex `account_id`s ordered by most recent activity.
+    public static func discoverCodexAccountIDs(
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [String] {
+        discoverCodexAccountsWithLastActivity(home: home)
+            .sorted { $0.value > $1.value }
+            .map(\.key)
+    }
+
+    /// Fast, zero-JSON-parsing lookup of the latest local usage timestamp for a given provider + account filter.
+    /// Used by `QuotaResetInference` to determine whether an offline/cached account had any post-reset activity.
+    public static func latestActivityDate(
+        for provider: CostProvider,
+        accountFilter: CostAccountFilter = .all,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        now: Date = Date()
+    ) -> Date? {
+        switch provider {
+        case .codex:
+            let all = discoverCodexAccountsWithLastActivity(home: home)
+            if case let .codexAccount(targetID) = accountFilter {
+                return all[targetID]
+            }
+            return all.values.max()
+
+        case .antigravity:
+            let ownership: SurfaceAccountOwnership? = {
+                if case let .surfaceOwnership(own) = accountFilter { return own }
+                return nil
+            }()
+            var best: TimeInterval = 0
+            // Single 60-day scan avoids double-walking 25k+ antigravity-cli brain dirs when recent 14d is empty.
+            let cutoff = now.addingTimeInterval(-60.0 * 86_400).timeIntervalSince1970
+            for (folder, surface) in [("antigravity", "desktop"), ("antigravity-cli", "cli")] {
+                if let ownership,
+                   !ownership.intervals.contains(where: { $0.surface == "*" || $0.surface == surface }) {
+                    continue
+                }
+                let brainRoot = home.appendingPathComponent(".gemini/\(folder)/brain", isDirectory: true).path
+                for (_, stamp) in findRecentAntigravityTranscripts(brainRoot: brainRoot, cutoff: cutoff) {
+                    if let ownership, !ownership.matches(surface: surface, timestamp: stamp.mtime) {
+                        continue
+                    }
+                    if stamp.mtime > best { best = stamp.mtime }
+                }
+            }
+            return best > 0 ? Date(timeIntervalSince1970: best) : nil
+
+        case .claude:
+            let ownership: SurfaceAccountOwnership? = {
+                if case let .surfaceOwnership(own) = accountFilter { return own }
+                return nil
+            }()
+            let projectsRoot = home.appendingPathComponent(".claude/projects", isDirectory: true)
+            var best: TimeInterval = 0
+            for lookbackDays in [14.0, 60.0] {
+                let cutoff = now.addingTimeInterval(-lookbackDays * 86_400).timeIntervalSince1970
+                for (_, stamp) in findRecentFilesRecursive(root: projectsRoot.path, suffix: ".jsonl", cutoff: cutoff) {
+                    if let ownership, !ownership.matches(surface: "default", timestamp: stamp.mtime) {
+                        continue
+                    }
+                    if stamp.mtime > best { best = stamp.mtime }
+                }
+                if best > 0 { break }
+            }
+            return best > 0 ? Date(timeIntervalSince1970: best) : nil
+        }
+    }
+
     /// Computes exact local usage & USD spend inside an arbitrary quota cycle window `[start, end]`.
     public func scanWindow(
         _ provider: CostProvider,
@@ -431,13 +564,15 @@ public actor LocalUsageCostScanner {
         end: Date = Date(),
         ttl: TimeInterval = 60,
         force: Bool = false,
-        routedOnly: Bool = false
+        routedOnly: Bool = false,
+        accountFilter: CostAccountFilter = .all
     ) async throws -> CycleWindowUsage {
         let clampedStart = min(start, end)
         let cacheKey = CycleCacheKey(
             provider: provider,
             startBucketEpoch: Int64(clampedStart.timeIntervalSince1970 / 60),
-            routedOnly: routedOnly
+            routedOnly: routedOnly,
+            accountFilterKey: accountFilter.cacheKeyFragment
         )
         if !force, let cached = cycleCache[cacheKey], end.timeIntervalSince(cached.computedAt) < ttl {
             return cached
@@ -454,7 +589,8 @@ public actor LocalUsageCostScanner {
                 start: cutoff,
                 end: nowEpoch,
                 cache: existingCache,
-                routedOnly: routedOnly
+                routedOnly: routedOnly,
+                accountFilter: accountFilter
             )
         }.value
 
@@ -471,7 +607,8 @@ public actor LocalUsageCostScanner {
         customStart: Date? = nil,
         ttl: TimeInterval = 60,
         force: Bool = false,
-        now: Date = Date()
+        now: Date = Date(),
+        accountFilter: CostAccountFilter = .all
     ) async throws -> ProviderCostSummary {
         let nowEpoch = now.timeIntervalSince1970
         let customStartEpoch: Int64
@@ -493,7 +630,12 @@ public actor LocalUsageCostScanner {
         }
 
         let effectiveTTL = range == .all ? max(ttl, 300) : ttl
-        let key = CacheKey(provider: provider, range: range, customStartEpoch: customStartEpoch)
+        let key = CacheKey(
+            provider: provider,
+            range: range,
+            customStartEpoch: customStartEpoch,
+            accountFilterKey: accountFilter.cacheKeyFragment
+        )
         if !force, let cached = summaryCache[key], nowEpoch - cached.computedAt.timeIntervalSince1970 < effectiveTTL {
             return cached
         }
@@ -503,11 +645,20 @@ public actor LocalUsageCostScanner {
         let result: (summary: ProviderCostSummary, updates: [String: CachedFile]) = try await Task.detached(priority: .utility) {
             switch provider {
             case .codex:
-                return try Self.scanCodex(home: home, range: range, cutoff: cutoff, now: nowEpoch, cache: existingCache)
+                return try Self.scanCodex(
+                    home: home, range: range, cutoff: cutoff, now: nowEpoch,
+                    cache: existingCache, accountFilter: accountFilter
+                )
             case .claude:
-                return try Self.scanClaude(home: home, range: range, cutoff: cutoff, now: nowEpoch, cache: existingCache)
+                return try Self.scanClaude(
+                    home: home, range: range, cutoff: cutoff, now: nowEpoch,
+                    cache: existingCache, accountFilter: accountFilter
+                )
             case .antigravity:
-                return try Self.scanAntigravity(home: home, range: range, cutoff: cutoff, now: nowEpoch, cache: existingCache)
+                return try Self.scanAntigravity(
+                    home: home, range: range, cutoff: cutoff, now: nowEpoch,
+                    cache: existingCache, accountFilter: accountFilter
+                )
             }
         }.value
 
@@ -544,7 +695,8 @@ public actor LocalUsageCostScanner {
         start: TimeInterval,
         end: TimeInterval,
         cache: [String: CachedFile],
-        routedOnly: Bool = false
+        routedOnly: Bool = false,
+        accountFilter: CostAccountFilter = .all
     ) throws -> (usage: CycleWindowUsage, updates: [String: CachedFile]) {
         var updates: [String: CachedFile] = [:]
         var usd: Double = 0
@@ -555,8 +707,12 @@ public actor LocalUsageCostScanner {
 
         switch provider {
         case .codex:
+            let targetCodexAccountID: String? = {
+                if case let .codexAccount(id) = accountFilter, !id.isEmpty { return id }
+                return nil
+            }()
             let dbPath = home.appendingPathComponent(".codex-usage/usage-index.sqlite").path
-            let dbTotals = queryCodexSQLiteTotals(dbPath: dbPath, start: start, end: end)
+            let dbTotals = queryCodexSQLiteTotals(dbPath: dbPath, start: start, end: end, accountID: targetCodexAccountID)
             if let dbTotals {
                 usd += dbTotals.usd
                 totalTokens += dbTotals.totalTokens
@@ -584,11 +740,12 @@ public actor LocalUsageCostScanner {
                     updates[path] = CachedFile(stamp: stamp, events: parsed, lastAccessed: end)
                 }
                 for event in parsed where event.timestamp > minOverlayTS && event.timestamp >= start && event.timestamp <= end + 60 {
+                    if let targetCodexAccountID, event.accountID != targetCodexAccountID { continue }
                     let tokens = event.uncachedInput + event.cachedInput + event.cacheWrite5m + event.cacheWrite1h + event.output
                     requests += 1
                     totalTokens += tokens
                     if let model = event.model, let rates = ratesForModel(model) {
-                        usd += (Double(event.uncachedInput) * rates.input + Double(event.cachedInput) * rates.cacheRead + Double(event.output) * rates.output) / 1_000_000.0
+                        usd += eventCostUSD(event, rates: rates)
                         pricedTokens += tokens
                     } else {
                         unpricedTokens += tokens
@@ -597,6 +754,10 @@ public actor LocalUsageCostScanner {
             }
 
         case .claude:
+            let ownership: SurfaceAccountOwnership? = {
+                if case let .surfaceOwnership(own) = accountFilter { return own }
+                return nil
+            }()
             let projectsRoot = home.appendingPathComponent(".claude/projects", isDirectory: true)
             let files = findRecentFilesRecursive(root: projectsRoot.path, suffix: ".jsonl", cutoff: start)
             for (path, stamp) in files {
@@ -609,17 +770,12 @@ public actor LocalUsageCostScanner {
                     updates[path] = CachedFile(stamp: stamp, events: parsed, lastAccessed: end)
                 }
                 for event in parsed where event.timestamp >= start && event.timestamp <= end + 60 {
+                    if let ownership, !ownership.matches(surface: "default", timestamp: event.timestamp) { continue }
                     let tokens = event.uncachedInput + event.cachedInput + event.cacheWrite5m + event.cacheWrite1h + event.output
                     requests += 1
                     totalTokens += tokens
                     if let model = event.model, let rates = ratesForModel(model) {
-                        usd += (
-                            Double(event.uncachedInput) * rates.input +
-                            Double(event.cachedInput) * rates.cacheRead +
-                            Double(event.cacheWrite5m) * rates.cacheWrite5m +
-                            Double(event.cacheWrite1h) * rates.cacheWrite1h +
-                            Double(event.output) * rates.output
-                        ) / 1_000_000.0
+                        usd += eventCostUSD(event, rates: rates)
                         pricedTokens += tokens
                     } else {
                         unpricedTokens += tokens
@@ -628,12 +784,20 @@ public actor LocalUsageCostScanner {
             }
 
         case .antigravity:
-            var files: [(path: String, brainRoot: String, stamp: FileStamp)] = []
-            for folder in ["antigravity", "antigravity-cli"] {
+            let ownership: SurfaceAccountOwnership? = {
+                if case let .surfaceOwnership(own) = accountFilter { return own }
+                return nil
+            }()
+            var files: [(path: String, brainRoot: String, surface: String, stamp: FileStamp)] = []
+            for (folder, surface) in [("antigravity", "desktop"), ("antigravity-cli", "cli")] {
                 try Task.checkCancellation()
+                if let ownership,
+                   !ownership.intervals.contains(where: { $0.surface == "*" || $0.surface == surface }) {
+                    continue
+                }
                 let brainRoot = home.appendingPathComponent(".gemini/\(folder)/brain", isDirectory: true).path
                 for (path, stamp) in findRecentAntigravityTranscripts(brainRoot: brainRoot, cutoff: start) {
-                    files.append((path: path, brainRoot: brainRoot, stamp: stamp))
+                    files.append((path: path, brainRoot: brainRoot, surface: surface, stamp: stamp))
                 }
             }
             let shouldCache = files.count <= 256
@@ -654,13 +818,14 @@ public actor LocalUsageCostScanner {
                     }
                 }
                 for event in parsed where event.timestamp >= start && event.timestamp <= end + 60 {
+                    if let ownership, !ownership.matches(surface: item.surface, timestamp: event.timestamp) { continue }
                     let isThirdParty = isThirdPartyModelInAGY(event.model)
                     if routedOnly ? !isThirdParty : isThirdParty { continue }
                     let tokens = event.uncachedInput + event.cachedInput + event.output
                     requests += 1
                     totalTokens += tokens
                     if let model = event.model, let rates = ratesForModel(model) {
-                        usd += (Double(event.uncachedInput) * rates.input + Double(event.cachedInput) * rates.cacheRead + Double(event.output) * rates.output) / 1_000_000.0
+                        usd += eventCostUSD(event, rates: rates)
                         pricedTokens += tokens
                     } else {
                         unpricedTokens += tokens
@@ -686,54 +851,52 @@ public actor LocalUsageCostScanner {
     private static func queryCodexSQLiteTotals(
         dbPath: String,
         start: TimeInterval,
-        end: TimeInterval
+        end: TimeInterval,
+        accountID: String? = nil
     ) -> (usd: Double, totalTokens: Int64, pricedTokens: Int64, unpricedTokens: Int64, requests: Int, maxIndexedTimestamp: TimeInterval)? {
         guard FileManager.default.isReadableFile(atPath: dbPath) else { return nil }
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
-              let db else {
-            if let db { sqlite3_close(db) }
-            return nil
-        }
-        defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 500)
-
-        var maxTS: TimeInterval = 0
-        var maxStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(timestamp_ms), 0) FROM events", -1, &maxStmt, nil) == SQLITE_OK,
-           let maxStmt {
-            defer { sqlite3_finalize(maxStmt) }
-            if sqlite3_step(maxStmt) == SQLITE_ROW {
-                maxTS = Double(sqlite3_column_int64(maxStmt, 0)) / 1000.0
+        return withReadOnlySQLite(at: dbPath, busyTimeoutMs: 500) { db in
+            var maxTS: TimeInterval = 0
+            var maxStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(timestamp_ms), 0) FROM events", -1, &maxStmt, nil) == SQLITE_OK,
+               let maxStmt {
+                defer { sqlite3_finalize(maxStmt) }
+                if sqlite3_step(maxStmt) == SQLITE_ROW {
+                    maxTS = Double(sqlite3_column_int64(maxStmt, 0)) / 1000.0
+                }
+            } else {
+                return nil
             }
-        } else {
-            return nil
-        }
 
-        let sql = """
-        SELECT
-            COUNT(*),
-            COALESCE(SUM(total), 0),
-            COALESCE(SUM(CASE WHEN cost_available = 1 THEN cost_priced_tokens ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN cost_available = 1 THEN cost_unpriced_tokens ELSE total END), 0),
-            COALESCE(SUM(CASE WHEN cost_available = 1 THEN cost_total ELSE 0 END), 0)
-        FROM events
-        WHERE timestamp_ms >= ? AND timestamp_ms <= ?
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, Int64(start * 1000.0))
-        sqlite3_bind_int64(stmt, 2, Int64((end + 60) * 1000.0))
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return (
-            usd: sqlite3_column_double(stmt, 4),
-            totalTokens: sqlite3_column_int64(stmt, 1),
-            pricedTokens: sqlite3_column_int64(stmt, 2),
-            unpricedTokens: sqlite3_column_int64(stmt, 3),
-            requests: Int(sqlite3_column_int64(stmt, 0)),
-            maxIndexedTimestamp: maxTS
-        )
+            let filterClause = accountID != nil ? " AND account_id = ?" : ""
+            let sql = """
+            SELECT
+                COUNT(*),
+                COALESCE(SUM(total), 0),
+                COALESCE(SUM(CASE WHEN cost_available = 1 THEN cost_priced_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN cost_available = 1 THEN cost_unpriced_tokens ELSE total END), 0),
+                COALESCE(SUM(CASE WHEN cost_available = 1 THEN cost_total ELSE 0 END), 0)
+            FROM events
+            WHERE timestamp_ms >= ? AND timestamp_ms <= ?\(filterClause)
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(start * 1000.0))
+            sqlite3_bind_int64(stmt, 2, Int64((end + 60) * 1000.0))
+            if let accountID {
+                sqlite3_bind_text(stmt, 3, accountID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            return (
+                usd: sqlite3_column_double(stmt, 4),
+                totalTokens: sqlite3_column_int64(stmt, 1),
+                pricedTokens: sqlite3_column_int64(stmt, 2),
+                unpricedTokens: sqlite3_column_int64(stmt, 3),
+                requests: Int(sqlite3_column_int64(stmt, 0)),
+                maxIndexedTimestamp: maxTS
+            )
+        }
     }
 
     private func pruneCacheIfNeeded() {
@@ -749,10 +912,17 @@ public actor LocalUsageCostScanner {
         range: UsageTimeRange,
         cutoff: TimeInterval,
         now: TimeInterval,
-        cache: [String: CachedFile]
+        cache: [String: CachedFile],
+        accountFilter: CostAccountFilter = .all
     ) throws -> (summary: ProviderCostSummary, updates: [String: CachedFile]) {
+        let targetCodexAccountID: String? = {
+            if case let .codexAccount(id) = accountFilter, !id.isEmpty { return id }
+            return nil
+        }()
         let dbPath = home.appendingPathComponent(".codex-usage/usage-index.sqlite").path
-        let sqliteResult = queryCodexSQLite(dbPath: dbPath, range: range, cutoff: cutoff, now: now)
+        let sqliteResult = queryCodexSQLite(
+            dbPath: dbPath, range: range, cutoff: cutoff, now: now, accountID: targetCodexAccountID
+        )
 
         let codexHome: URL
         if let env = ProcessInfo.processInfo.environment["CODEX_HOME"], !env.isEmpty {
@@ -781,6 +951,7 @@ public actor LocalUsageCostScanner {
                 updates[path] = CachedFile(stamp: stamp, events: parsed, lastAccessed: now)
             }
             for event in parsed where event.timestamp >= cutoff && event.timestamp <= now + 60 {
+                if let targetCodexAccountID, event.accountID != targetCodexAccountID { continue }
                 if sqliteResult == nil || event.timestamp > minOverlayTimestamp {
                     overlayEvents.append(event)
                 }
@@ -897,11 +1068,12 @@ public actor LocalUsageCostScanner {
         dbPath: String,
         range: UsageTimeRange,
         cutoff: TimeInterval,
-        now: TimeInterval
+        now: TimeInterval,
+        accountID: String? = nil
     ) -> SQLiteCodexAggregate? {
         guard FileManager.default.isReadableFile(atPath: dbPath) else { return nil }
         return withReadOnlySQLite(at: dbPath, busyTimeoutMs: 500) { db in
-            queryCodexSQLiteHandle(db: db, range: range, cutoff: cutoff, now: now)
+            queryCodexSQLiteHandle(db: db, range: range, cutoff: cutoff, now: now, accountID: accountID)
         }
     }
 
@@ -909,7 +1081,8 @@ public actor LocalUsageCostScanner {
         db: OpaquePointer,
         range: UsageTimeRange,
         cutoff: TimeInterval,
-        now: TimeInterval
+        now: TimeInterval,
+        accountID: String? = nil
     ) -> SQLiteCodexAggregate? {
 
         var agg = SQLiteCodexAggregate(
@@ -918,25 +1091,32 @@ public actor LocalUsageCostScanner {
             bucketRequests: Array(repeating: 0, count: range.bucketCount)
         )
 
-        // 1. Check earliest + latest timestamps indexed in DB
-        var boundsStmt: OpaquePointer?
-        var minTS: TimeInterval?
-        if sqlite3_prepare_v2(
-            db,
-            "SELECT COALESCE(MIN(timestamp_ms), 0), COALESCE(MAX(timestamp_ms), 0) FROM events",
-            -1,
-            &boundsStmt,
-            nil
-        ) == SQLITE_OK, let boundsStmt {
-            defer { sqlite3_finalize(boundsStmt) }
-            if sqlite3_step(boundsStmt) == SQLITE_ROW {
-                let rawMin = sqlite3_column_int64(boundsStmt, 0)
-                let rawMax = sqlite3_column_int64(boundsStmt, 1)
-                if rawMin > 0 { minTS = Double(rawMin) / 1000.0 }
-                agg.maxIndexedTimestamp = Double(rawMax) / 1000.0
+        // 1. Check global index high-water mark (for JSONL overlay) and earliest event timestamp (account-scoped if filtered).
+        var globalMaxStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(timestamp_ms), 0) FROM events", -1, &globalMaxStmt, nil) == SQLITE_OK,
+           let globalMaxStmt {
+            defer { sqlite3_finalize(globalMaxStmt) }
+            if sqlite3_step(globalMaxStmt) == SQLITE_ROW {
+                agg.maxIndexedTimestamp = Double(sqlite3_column_int64(globalMaxStmt, 0)) / 1000.0
             }
         } else {
             return nil
+        }
+
+        var minTS: TimeInterval?
+        let minSQL = accountID != nil
+            ? "SELECT COALESCE(MIN(timestamp_ms), 0) FROM events WHERE account_id = ?"
+            : "SELECT COALESCE(MIN(timestamp_ms), 0) FROM events"
+        var boundsStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, minSQL, -1, &boundsStmt, nil) == SQLITE_OK, let boundsStmt {
+            defer { sqlite3_finalize(boundsStmt) }
+            if let accountID {
+                sqlite3_bind_text(boundsStmt, 1, accountID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+            if sqlite3_step(boundsStmt) == SQLITE_ROW {
+                let rawMin = sqlite3_column_int64(boundsStmt, 0)
+                if rawMin > 0 { minTS = Double(rawMin) / 1000.0 }
+            }
         }
 
         let effectiveCutoff: TimeInterval
@@ -953,6 +1133,7 @@ public actor LocalUsageCostScanner {
         let cutoffMs = Int64(effectiveCutoff * 1000.0)
         let nowMs = Int64((now + 60) * 1000.0)
         let bucketDurationMs = max(1, Int64((span / Double(range.bucketCount)) * 1000.0))
+        let acctClause = accountID != nil ? " AND account_id = ?" : ""
 
         // 2. Totals + bucket breakdown in a single fast indexed scan
         let bucketSQL = """
@@ -967,7 +1148,7 @@ public actor LocalUsageCostScanner {
             COALESCE(SUM(CASE WHEN cost_available = 1 THEN cost_unpriced_tokens ELSE total END), 0),
             COALESCE(SUM(CASE WHEN cost_available = 1 THEN cost_total ELSE 0 END), 0)
         FROM events
-        WHERE timestamp_ms >= ? AND timestamp_ms <= ?
+        WHERE timestamp_ms >= ? AND timestamp_ms <= ?\(acctClause)
         GROUP BY bucket_idx
         """
         var bucketStmt: OpaquePointer?
@@ -977,6 +1158,9 @@ public actor LocalUsageCostScanner {
             sqlite3_bind_int64(bucketStmt, 2, bucketDurationMs)
             sqlite3_bind_int64(bucketStmt, 3, cutoffMs)
             sqlite3_bind_int64(bucketStmt, 4, nowMs)
+            if let accountID {
+                sqlite3_bind_text(bucketStmt, 5, accountID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
             while sqlite3_step(bucketStmt) == SQLITE_ROW {
                 let rawIdx = Int(sqlite3_column_int64(bucketStmt, 0))
                 let idx = max(0, min(range.bucketCount - 1, rawIdx))
@@ -1007,7 +1191,7 @@ public actor LocalUsageCostScanner {
         let modelSQL = """
         SELECT model, COALESCE(SUM(total), 0), COALESCE(SUM(CASE WHEN cost_available = 1 THEN cost_total ELSE 0 END), 0)
         FROM events
-        WHERE timestamp_ms >= ? AND timestamp_ms <= ? AND model != ''
+        WHERE timestamp_ms >= ? AND timestamp_ms <= ? AND model != ''\(acctClause)
         GROUP BY model
         """
         var modelStmt: OpaquePointer?
@@ -1015,6 +1199,9 @@ public actor LocalUsageCostScanner {
             defer { sqlite3_finalize(modelStmt) }
             sqlite3_bind_int64(modelStmt, 1, cutoffMs)
             sqlite3_bind_int64(modelStmt, 2, nowMs)
+            if let accountID {
+                sqlite3_bind_text(modelStmt, 3, accountID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
             while sqlite3_step(modelStmt) == SQLITE_ROW {
                 guard let cName = sqlite3_column_text(modelStmt, 0) else { continue }
                 let name = String(cString: cName)
@@ -1058,11 +1245,7 @@ public actor LocalUsageCostScanner {
 
             let cost: Double
             if let model = event.model, let rates = ratesForModel(model) {
-                cost = (
-                    Double(event.uncachedInput) * rates.input +
-                    Double(event.cachedInput) * rates.cacheRead +
-                    Double(event.output) * rates.output
-                ) / 1_000_000.0
+                cost = eventCostUSD(event, rates: rates)
                 agg.usd += cost
                 agg.pricedTokens += tokens
                 agg.bucketUSD[idx] += cost
@@ -1188,8 +1371,13 @@ public actor LocalUsageCostScanner {
         range: UsageTimeRange,
         cutoff: TimeInterval,
         now: TimeInterval,
-        cache: [String: CachedFile]
+        cache: [String: CachedFile],
+        accountFilter: CostAccountFilter = .all
     ) throws -> (summary: ProviderCostSummary, updates: [String: CachedFile]) {
+        let ownership: SurfaceAccountOwnership? = {
+            if case let .surfaceOwnership(own) = accountFilter { return own }
+            return nil
+        }()
         let projectsRoot = home.appendingPathComponent(".claude/projects", isDirectory: true)
         let files = findRecentFilesRecursive(root: projectsRoot.path, suffix: ".jsonl", cutoff: cutoff)
         var events: [UsageEvent] = []
@@ -1205,6 +1393,7 @@ public actor LocalUsageCostScanner {
                 updates[path] = CachedFile(stamp: stamp, events: parsed, lastAccessed: now)
             }
             for event in parsed where event.timestamp >= cutoff && event.timestamp <= now + 60 {
+                if let ownership, !ownership.matches(surface: "default", timestamp: event.timestamp) { continue }
                 events.append(event)
                 if firstTS == nil || event.timestamp < firstTS! { firstTS = event.timestamp }
             }
@@ -1230,14 +1419,23 @@ public actor LocalUsageCostScanner {
         range: UsageTimeRange,
         cutoff: TimeInterval,
         now: TimeInterval,
-        cache: [String: CachedFile]
+        cache: [String: CachedFile],
+        accountFilter: CostAccountFilter = .all
     ) throws -> (summary: ProviderCostSummary, updates: [String: CachedFile]) {
-        var files: [(path: String, brainRoot: String, stamp: FileStamp)] = []
-        for folder in ["antigravity", "antigravity-cli"] {
+        let ownership: SurfaceAccountOwnership? = {
+            if case let .surfaceOwnership(own) = accountFilter { return own }
+            return nil
+        }()
+        var files: [(path: String, brainRoot: String, surface: String, stamp: FileStamp)] = []
+        for (folder, surface) in [("antigravity", "desktop"), ("antigravity-cli", "cli")] {
             try Task.checkCancellation()
+            if let ownership,
+               !ownership.intervals.contains(where: { $0.surface == "*" || $0.surface == surface }) {
+                continue
+            }
             let brainRoot = home.appendingPathComponent(".gemini/\(folder)/brain", isDirectory: true).path
             for (path, stamp) in findRecentAntigravityTranscripts(brainRoot: brainRoot, cutoff: cutoff) {
-                files.append((path: path, brainRoot: brainRoot, stamp: stamp))
+                files.append((path: path, brainRoot: brainRoot, surface: surface, stamp: stamp))
             }
         }
         var events: [UsageEvent] = []
@@ -1264,6 +1462,7 @@ public actor LocalUsageCostScanner {
                 }
             }
             for event in parsed where event.timestamp >= cutoff && event.timestamp <= now + 60 {
+                if let ownership, !ownership.matches(surface: item.surface, timestamp: event.timestamp) { continue }
                 if isThirdPartyModelInAGY(event.model) {
                     routedEvents.append(event)
                     if firstRoutedTS == nil || event.timestamp < firstRoutedTS! { firstRoutedTS = event.timestamp }
@@ -1520,8 +1719,15 @@ public actor LocalUsageCostScanner {
         struct Payload: Decodable {
             let type: String?
             let model: String?
+            let service_tier: String?
+            let thread_settings: ThreadSettings?
             let info: Info?
             let usage: Usage?
+        }
+
+        struct ThreadSettings: Decodable {
+            let model: String?
+            let service_tier: String?
         }
 
         struct Info: Decodable {
@@ -1532,6 +1738,7 @@ public actor LocalUsageCostScanner {
         struct Usage: Decodable {
             let input_tokens: Int64?
             let cached_input_tokens: Int64?
+            let cache_write_input_tokens: Int64?
             let output_tokens: Int64?
         }
     }
@@ -1592,7 +1799,11 @@ public actor LocalUsageCostScanner {
         let id: String?
     }
 
+    private static let codexSessionMetaBytes = Array("\"session_meta\"".utf8)
+    private static let codexCreatorAccountIDKey = Array("\"creator_account_id\":".utf8)
+    private static let codexAuthModeKey = Array("\"auth_mode\":".utf8)
     private static let codexTurnBytes = Array("\"turn_context\"".utf8)
+    private static let codexThreadSettingsBytes = Array("\"thread_settings_applied\"".utf8)
     private static let codexTokenBytes = Array("\"token_count\"".utf8)
     private static let codexUsageRecordBytes = Array("\"token_usage_record\"".utf8)
     private static let codexResponseItemBytes = Array("\"response_item\"".utf8)
@@ -1747,14 +1958,20 @@ public actor LocalUsageCostScanner {
         let decoder = JSONDecoder()
         var events: [UsageEvent] = []
         var currentModel: String?
+        var currentServiceTier: String?
+        var sessionAccountID: String?
+        var sessionAuthMode: String?
         var prevInput: Int64 = 0
         var prevCached: Int64 = 0
+        var prevCacheWrite: Int64 = 0
         var prevOutput: Int64 = 0
         var hasPrevious = false
         var timer = CodexRequestTimer()
 
         let needles = [
+            codexSessionMetaBytes,
             codexTurnBytes,
+            codexThreadSettingsBytes,
             codexTokenBytes,
             codexUsageRecordBytes,
             codexResponseItemBytes,
@@ -1779,12 +1996,32 @@ public actor LocalUsageCostScanner {
                 .map { Int64(($0 * 1000.0).rounded()) }
 
             switch rowType {
+            case "session_meta":
+                if sessionAccountID == nil,
+                   let aid = extractString(raw, key: codexCreatorAccountIDKey)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !aid.isEmpty {
+                    sessionAccountID = aid
+                }
+                if sessionAuthMode == nil,
+                   let auth = extractString(raw, key: codexAuthModeKey)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !auth.isEmpty {
+                    sessionAuthMode = auth
+                }
+                return
+
             case "turn_context":
                 if let tsMs = headerTSMs { timer.observeBoundary(tsMs) }
                 let line = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: raw.count, deallocator: .none)
-                if let row = try? decoder.decode(CodexRow.self, from: line),
-                   let model = row.payload?.model, !model.isEmpty {
-                    currentModel = model
+                if let row = try? decoder.decode(CodexRow.self, from: line) {
+                    if let model = row.payload?.model, !model.isEmpty {
+                        currentModel = model
+                    }
+                    if let tier = row.payload?.service_tier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !tier.isEmpty {
+                        currentServiceTier = tier
+                    }
                 }
                 return
 
@@ -1821,6 +2058,20 @@ public actor LocalUsageCostScanner {
             case "event_msg":
                 guard let pHead = payloadHead,
                       let evtType = extractString(pHead, key: codexTypeKey) else { return }
+                if evtType == "thread_settings_applied" {
+                    let line = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: raw.count, deallocator: .none)
+                    if let row = try? decoder.decode(CodexRow.self, from: line),
+                       let settings = row.payload?.thread_settings {
+                        if let tier = settings.service_tier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !tier.isEmpty {
+                            currentServiceTier = tier
+                        }
+                        if currentModel == nil, let model = settings.model, !model.isEmpty {
+                            currentModel = model
+                        }
+                    }
+                    return
+                }
                 if evtType == "task_started" || evtType == "turn_aborted" {
                     if let tsMs = headerTSMs { timer.observeTurnReset(tsMs) }
                     return
@@ -1854,28 +2105,34 @@ public actor LocalUsageCostScanner {
 
             let cumIn = max(0, total?.input_tokens ?? 0)
             let cumCached = max(0, total?.cached_input_tokens ?? 0)
+            let cumCacheWrite = max(0, total?.cache_write_input_tokens ?? 0)
             let cumOut = max(0, total?.output_tokens ?? 0)
 
             let deltaIn: Int64
             let deltaCached: Int64
+            let deltaCacheWrite: Int64
             let deltaOut: Int64
             if total != nil {
                 if hasPrevious {
                     deltaIn = max(0, cumIn - prevInput)
                     deltaCached = max(0, cumCached - prevCached)
+                    deltaCacheWrite = max(0, cumCacheWrite - prevCacheWrite)
                     deltaOut = max(0, cumOut - prevOutput)
                 } else {
                     deltaIn = last != nil ? max(0, last?.input_tokens ?? 0) : cumIn
                     deltaCached = last != nil ? max(0, last?.cached_input_tokens ?? 0) : cumCached
+                    deltaCacheWrite = last != nil ? max(0, last?.cache_write_input_tokens ?? 0) : cumCacheWrite
                     deltaOut = last != nil ? max(0, last?.output_tokens ?? 0) : cumOut
                 }
                 prevInput = cumIn
                 prevCached = cumCached
+                prevCacheWrite = cumCacheWrite
                 prevOutput = cumOut
                 hasPrevious = true
             } else if let last {
                 deltaIn = max(0, last.input_tokens ?? 0)
                 deltaCached = max(0, last.cached_input_tokens ?? 0)
+                deltaCacheWrite = max(0, last.cache_write_input_tokens ?? 0)
                 deltaOut = max(0, last.output_tokens ?? 0)
             } else {
                 return
@@ -1884,8 +2141,31 @@ public actor LocalUsageCostScanner {
             guard deltaIn > 0 || deltaOut > 0 else { return }
             let reqIn = last != nil ? max(0, last?.input_tokens ?? 0) : deltaIn
             let reqCached = min(reqIn, last != nil ? max(0, last?.cached_input_tokens ?? 0) : deltaCached)
-            let reqUncached = max(0, reqIn - reqCached)
+            let rawReqCacheWrite = min(max(0, reqIn - reqCached), last != nil ? max(0, last?.cache_write_input_tokens ?? 0) : deltaCacheWrite)
             let reqOut = last != nil ? max(0, last?.output_tokens ?? 0) : deltaOut
+
+            let normalizedAuth = sessionAuthMode?.lowercased()
+                .replacingOccurrences(of: "-", with: "")
+                .replacingOccurrences(of: "_", with: "")
+            let isAPIKeyBilling = (normalizedAuth == "apikey")
+            let reqCacheWrite: Int64 = isAPIKeyBilling ? rawReqCacheWrite : 0
+            let reqUncached = max(0, reqIn - reqCached - reqCacheWrite)
+
+            var inputMultiplier = 1.0
+            var outputMultiplier = 1.0
+            if isAPIKeyBilling && reqIn > 272_000 && supportsLongContextTier(currentModel) {
+                inputMultiplier *= 2.0
+                outputMultiplier *= 1.5
+            }
+            let tierLower = currentServiceTier?.lowercased()
+            let modelHasFastSuffix = currentModel?.lowercased().hasSuffix("-fast") == true
+            if (tierLower == "priority" || tierLower == "fast") && !modelHasFastSuffix {
+                inputMultiplier *= 2.0
+                outputMultiplier *= 2.0
+            } else if tierLower == "flex" || tierLower == "batch" {
+                inputMultiplier *= 0.5
+                outputMultiplier *= 0.5
+            }
 
             guard let tsString = row.timestamp,
                   let ts = QuotaFormatters.parseISO8601(tsString)?.timeIntervalSince1970 else { return }
@@ -1902,10 +2182,14 @@ public actor LocalUsageCostScanner {
                 model: currentModel,
                 uncachedInput: reqUncached,
                 cachedInput: reqCached,
+                cacheWrite5m: reqCacheWrite,
                 output: reqOut,
+                inputMultiplier: inputMultiplier,
+                outputMultiplier: outputMultiplier,
                 latencyMs: timing?.latencyMs,
                 firstTokenMs: timing?.firstTokenMs,
-                isExactTiming: false
+                isExactTiming: false,
+                accountID: sessionAccountID
             ))
         }
         return events
@@ -2672,6 +2956,56 @@ public actor LocalUsageCostScanner {
         let cacheWrite5m: Double
         let cacheWrite1h: Double
         let output: Double
+
+        func scaled(by factor: Double) -> TokenRates {
+            TokenRates(
+                input: input * factor,
+                cacheRead: cacheRead * factor,
+                cacheWrite5m: cacheWrite5m * factor,
+                cacheWrite1h: cacheWrite1h * factor,
+                output: output * factor
+            )
+        }
+    }
+
+    private static func eventCostUSD(_ event: UsageEvent, rates: TokenRates) -> Double {
+        let inputCost = (
+            Double(event.uncachedInput) * rates.input +
+            Double(event.cachedInput) * rates.cacheRead +
+            Double(event.cacheWrite5m) * rates.cacheWrite5m +
+            Double(event.cacheWrite1h) * rates.cacheWrite1h
+        ) * event.inputMultiplier
+        let outputCost = Double(event.output) * rates.output * event.outputMultiplier
+        return (inputCost + outputCost) / 1_000_000.0
+    }
+
+    private static func normalizeOpenAIModelName(_ rawModel: String) -> String {
+        var normalized = rawModel
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"(-\d{4}-\d{2}-\d{2}|-\d{8})$"#, with: "", options: .regularExpression)
+        if normalized.hasSuffix("-fast") {
+            normalized = String(normalized.dropLast("-fast".count))
+        }
+        return normalized
+    }
+
+    /// OpenAI models that bill long-context requests (>272K input tokens) at 2x input/cache and 1.5x output on API billing.
+    private static func supportsLongContextTier(_ rawModel: String?) -> Bool {
+        guard let rawModel, !rawModel.isEmpty else { return false }
+        let normalized = normalizeOpenAIModelName(rawModel)
+        switch normalized {
+        case "gpt-6.3-astra", "gpt-6.3-astra-law", "gpt-6.3-astra-healthcare",
+             "gpt-6.2-astra", "gpt-6.2-astra-law", "gpt-6.2-sol",
+             "gpt-6.1-sol", "gpt-6.1-terra",
+             "gpt-6-astra", "gpt-6-astra-law", "gpt-6-sol", "gpt-6-luna",
+             "gpt-5.6-sol", "gpt-5.6", "gpt-daybreak-blue-latest",
+             "gpt-5.6-terra", "gpt-5.6-luna",
+             "gpt-5.5", "gpt-5.4":
+            return true
+        default:
+            return normalized.hasPrefix("gpt-6")
+        }
     }
 
     private static func alignStartForAllRange(earliest: TimeInterval?, now: TimeInterval) -> TimeInterval {
@@ -2783,13 +3117,7 @@ public actor LocalUsageCostScanner {
             bucketRequests[idx] += 1
 
             if let model = event.model, let rates = ratesForModel(model) {
-                let cost = (
-                    Double(event.uncachedInput) * rates.input +
-                    Double(event.cachedInput) * rates.cacheRead +
-                    Double(event.cacheWrite5m) * rates.cacheWrite5m +
-                    Double(event.cacheWrite1h) * rates.cacheWrite1h +
-                    Double(event.output) * rates.output
-                ) / 1_000_000.0
+                let cost = eventCostUSD(event, rates: rates)
                 usd += cost
                 pricedTokens += tokens
                 bucketUSD[idx] += cost
@@ -2944,32 +3272,45 @@ public actor LocalUsageCostScanner {
         )
     }
 
-    /// Reference Standard USD rates per 1M tokens (2026-11-24 catalog).
+    /// Reference Standard USD rates per 1M tokens (2026-12-15 catalog, incl. GPT-6.3 Astra).
     private static func ratesForModel(_ rawModel: String) -> TokenRates? {
-        let normalized = rawModel
+        var normalized = rawModel
             .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: #"(-\d{4}-\d{2}-\d{2}|-\d{8})$"#, with: "", options: .regularExpression)
 
+        var tierMultiplier = 1.0
+        if normalized.hasSuffix("-fast") {
+            normalized = String(normalized.dropLast("-fast".count))
+            tierMultiplier = 2.0
+        }
+
+        guard let base = baseRatesForModel(normalized) else { return nil }
+        return tierMultiplier == 1.0 ? base : base.scaled(by: tierMultiplier)
+    }
+
+    private static func baseRatesForModel(_ normalized: String) -> TokenRates? {
         switch normalized {
+        case "gpt-6.3-astra", "gpt-6.3-astra-law", "gpt-6.3-astra-healthcare":
+            return TokenRates(input: 8.00, cacheRead: 0.40, cacheWrite5m: 10.00, cacheWrite1h: 20.00, output: 40.00)
         case "gpt-6.2-astra", "gpt-6.2-astra-law":
-            return TokenRates(input: 8.00, cacheRead: 0.40, cacheWrite5m: 10.00, cacheWrite1h: 10.00, output: 40.00)
+            return TokenRates(input: 8.00, cacheRead: 0.40, cacheWrite5m: 10.00, cacheWrite1h: 20.00, output: 40.00)
         case "gpt-6.2-sol", "gpt-6.1-sol":
-            return TokenRates(input: 2.00, cacheRead: 0.10, cacheWrite5m: 2.50, cacheWrite1h: 2.50, output: 10.00)
+            return TokenRates(input: 2.00, cacheRead: 0.10, cacheWrite5m: 2.50, cacheWrite1h: 5.00, output: 10.00)
         case "gpt-6.1-terra":
-            return TokenRates(input: 1.00, cacheRead: 0.05, cacheWrite5m: 1.25, cacheWrite1h: 1.25, output: 5.00)
+            return TokenRates(input: 1.00, cacheRead: 0.05, cacheWrite5m: 1.25, cacheWrite1h: 2.50, output: 5.00)
         case "gpt-6-astra", "gpt-6-astra-law", "gpt-6-rosalind-research":
-            return TokenRates(input: 10.00, cacheRead: 1.00, cacheWrite5m: 12.50, cacheWrite1h: 12.50, output: 50.00)
+            return TokenRates(input: 10.00, cacheRead: 1.00, cacheWrite5m: 12.50, cacheWrite1h: 25.00, output: 50.00)
         case "gpt-6-sol":
-            return TokenRates(input: 2.00, cacheRead: 0.20, cacheWrite5m: 2.50, cacheWrite1h: 2.50, output: 10.00)
+            return TokenRates(input: 2.00, cacheRead: 0.20, cacheWrite5m: 2.50, cacheWrite1h: 5.00, output: 10.00)
         case "gpt-6-luna":
-            return TokenRates(input: 0.10, cacheRead: 0.01, cacheWrite5m: 0.125, cacheWrite1h: 0.125, output: 0.50)
+            return TokenRates(input: 0.10, cacheRead: 0.01, cacheWrite5m: 0.125, cacheWrite1h: 0.25, output: 0.50)
         case "gpt-5.6-sol", "gpt-5.6", "gpt-daybreak-blue-latest":
-            return TokenRates(input: 4.00, cacheRead: 0.40, cacheWrite5m: 5.00, cacheWrite1h: 5.00, output: 20.00)
+            return TokenRates(input: 4.00, cacheRead: 0.40, cacheWrite5m: 5.00, cacheWrite1h: 10.00, output: 20.00)
         case "gpt-5.6-terra":
-            return TokenRates(input: 2.00, cacheRead: 0.20, cacheWrite5m: 2.50, cacheWrite1h: 2.50, output: 12.00)
+            return TokenRates(input: 2.00, cacheRead: 0.20, cacheWrite5m: 2.50, cacheWrite1h: 5.00, output: 12.00)
         case "gpt-5.6-luna":
-            return TokenRates(input: 0.20, cacheRead: 0.02, cacheWrite5m: 0.25, cacheWrite1h: 0.25, output: 1.20)
+            return TokenRates(input: 0.20, cacheRead: 0.02, cacheWrite5m: 0.25, cacheWrite1h: 0.50, output: 1.20)
         case "gpt-5.5":
             return TokenRates(input: 5.00, cacheRead: 0.50, cacheWrite5m: 5.00, cacheWrite1h: 5.00, output: 30.00)
         case "gpt-5.4":
@@ -3041,8 +3382,20 @@ public actor LocalUsageCostScanner {
         if normalized.hasPrefix("gpt-oss") {
             return TokenRates(input: 0.08, cacheRead: 0.008, cacheWrite5m: 0.08, cacheWrite1h: 0.08, output: 0.30)
         }
+        if normalized.hasPrefix("gpt-6") && normalized.contains("astra") {
+            return TokenRates(input: 8.00, cacheRead: 0.40, cacheWrite5m: 10.00, cacheWrite1h: 20.00, output: 40.00)
+        }
+        if normalized.hasPrefix("gpt-6") && normalized.contains("sol") {
+            return TokenRates(input: 2.00, cacheRead: 0.10, cacheWrite5m: 2.50, cacheWrite1h: 5.00, output: 10.00)
+        }
+        if normalized.hasPrefix("gpt-6") && normalized.contains("terra") {
+            return TokenRates(input: 1.00, cacheRead: 0.05, cacheWrite5m: 1.25, cacheWrite1h: 2.50, output: 5.00)
+        }
+        if normalized.hasPrefix("gpt-6") && normalized.contains("luna") {
+            return TokenRates(input: 0.10, cacheRead: 0.01, cacheWrite5m: 0.125, cacheWrite1h: 0.25, output: 0.50)
+        }
         if normalized.hasPrefix("gpt-6") {
-            return TokenRates(input: 2.00, cacheRead: 0.20, cacheWrite5m: 2.50, cacheWrite1h: 2.50, output: 10.00)
+            return TokenRates(input: 2.00, cacheRead: 0.20, cacheWrite5m: 2.50, cacheWrite1h: 5.00, output: 10.00)
         }
         if normalized.hasPrefix("gpt-5") {
             return TokenRates(input: 1.25, cacheRead: 0.125, cacheWrite5m: 1.25, cacheWrite1h: 1.25, output: 10.00)

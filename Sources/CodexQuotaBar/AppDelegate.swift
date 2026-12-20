@@ -17,16 +17,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logger.info("applicationDidFinishLaunching (ai-quota-bar v2.5)")
+        logger.info("applicationDidFinishLaunching (ai-quota-bar v2.7)")
         NSApp.setActivationPolicy(.accessory)
         AlarmNotifier.shared.configure(delegate: self)
 
         ensureStatusItem()
         let widget = DesktopWidgetController(
             store: store,
-            onOpenPopover: { [weak self] tappedProvider in
+            onOpenPopover: { [weak self] tappedProvider, tappedAccountID in
                 guard let self, let button = self.statusItem?.button else { return }
-                self.openPopover(relativeTo: button, initialPage: .main, provider: tappedProvider)
+                self.openPopover(relativeTo: button, initialPage: .main, provider: tappedProvider, accountID: tappedAccountID)
             },
             onCustomizeWidget: { [weak self] in
                 guard let self, let button = self.statusItem?.button else { return }
@@ -51,10 +51,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         store.start()
         widget.syncWithStore()
 
-        NSWorkspace.shared.notificationCenter.addObserver(
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(
             self,
             selector: #selector(workspaceDidWake),
             name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+        wsCenter.addObserver(
+            self,
+            selector: #selector(workspaceAppDidActivateOrLaunch(_:)),
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil
+        )
+        wsCenter.addObserver(
+            self,
+            selector: #selector(workspaceAppDidActivateOrLaunch(_:)),
+            name: NSWorkspace.didLaunchApplicationNotification,
             object: nil
         )
     }
@@ -86,6 +99,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     @objc private func workspaceDidWake(_ notification: Notification) {
         store.handleSystemWake()
+    }
+
+    @objc private func workspaceAppDidActivateOrLaunch(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              let provider = UsageProvider(bundleIdentifier: app.bundleIdentifier) else { return }
+        store.handleProviderAppActivity(provider)
     }
 
     // MARK: - Status Bar Item
@@ -138,10 +157,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     private func openPopover(
         relativeTo button: NSStatusBarButton,
         initialPage: PopoverInitialPage = .main,
-        provider: UsageProvider? = nil
+        provider: UsageProvider? = nil,
+        accountID: String? = nil
     ) {
         if let provider {
-            store.selectTab(provider)
+            store.selectProviderAndAccount(provider, accountID: accountID)
         }
         let popover = self.popover ?? makePopover()
         self.popover = popover
@@ -158,7 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         popover.contentViewController = hosting
 
         if !popover.isShown {
-            store.popoverDidOpen()
+            store.popoverDidOpen(preferredProvider: provider, preferredAccountID: accountID)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
         NSApp.activate(ignoringOtherApps: true)

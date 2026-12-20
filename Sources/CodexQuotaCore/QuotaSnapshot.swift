@@ -26,6 +26,8 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
     public let weeklyResetsAt: Date?
     public let weeklyWindowStart: Date?
     public let accountIdentifier: String?
+    public let accountEmail: String?
+    public let accountName: String?
     public let planType: String?
     public let observedAt: Date
     public let source: Source
@@ -42,6 +44,8 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
         weeklyResetsAt: Date?,
         weeklyWindowStart: Date?,
         accountIdentifier: String?,
+        accountEmail: String? = nil,
+        accountName: String? = nil,
         planType: String? = nil,
         observedAt: Date = Date(),
         source: Source
@@ -57,9 +61,33 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
         self.weeklyResetsAt = weeklyResetsAt
         self.weeklyWindowStart = weeklyWindowStart
         self.accountIdentifier = accountIdentifier
+        self.accountEmail = accountEmail
+        self.accountName = accountName
         self.planType = planType
         self.observedAt = observedAt
         self.source = source
+    }
+
+    public func withAccountIdentity(_ identity: AccountIdentity?) -> QuotaSnapshot {
+        guard let identity else { return self }
+        return QuotaSnapshot(
+            remainingPercent: remainingPercent,
+            isExhausted: isExhausted,
+            fiveHourRemainingPercent: fiveHourRemainingPercent,
+            fiveHourResetsAt: fiveHourResetsAt,
+            weeklyUsedPercent: weeklyUsedPercent,
+            remainingCredits: remainingCredits,
+            resetsAt: resetsAt,
+            windowStart: windowStart,
+            weeklyResetsAt: weeklyResetsAt,
+            weeklyWindowStart: weeklyWindowStart,
+            accountIdentifier: accountIdentifier ?? identity.id,
+            accountEmail: accountEmail ?? identity.email,
+            accountName: accountName ?? identity.displayName,
+            planType: planType ?? identity.planType,
+            observedAt: observedAt,
+            source: source
+        )
     }
 
     public var weeklyRemainingPercent: Double? {

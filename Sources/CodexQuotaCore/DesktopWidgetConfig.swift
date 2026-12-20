@@ -81,9 +81,32 @@ public enum DesktopWidgetValueMode: String, CaseIterable, Codable, Sendable {
     }
 }
 
+public enum AccountWidgetMetric: String, CaseIterable, Codable, Sendable {
+    case weekly
+    case fiveHours
+    case cycleSpend
+
+    public var title: String {
+        switch self {
+        case .weekly: "每周剩余"
+        case .fiveHours: "5小时剩余"
+        case .cycleSpend: "本周期花费"
+        }
+    }
+
+    public var shortSuffix: String {
+        switch self {
+        case .weekly: "周"
+        case .fiveHours: "5h"
+        case .cycleSpend: "$"
+        }
+    }
+}
+
 public enum DesktopWidgetSlotSelection: Hashable, Codable, Sendable {
     case builtin(DesktopWidgetBuiltinSlot)
     case customHarness(id: String)
+    case accountSlot(providerRaw: String, accountID: String, metric: AccountWidgetMetric)
 
     public static let defaultSlots: [DesktopWidgetSlotSelection] = [
         .builtin(.codexWeekly),
@@ -96,10 +119,26 @@ public enum DesktopWidgetSlotSelection: Hashable, Codable, Sendable {
         switch self {
         case let .builtin(slot): "builtin:\(slot.rawValue)"
         case let .customHarness(id): "harness:\(id)"
+        case let .accountSlot(providerRaw, accountID, metric):
+            "acct:\(providerRaw):\(metric.rawValue):\(accountID)"
         }
     }
 
     public init(storageString: String) {
+        if storageString.hasPrefix("acct:") {
+            let body = String(storageString.dropFirst("acct:".count))
+            let parts = body.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+            if parts.count == 3,
+               let metric = AccountWidgetMetric(rawValue: String(parts[1])),
+               !parts[0].isEmpty, !parts[2].isEmpty {
+                self = .accountSlot(
+                    providerRaw: String(parts[0]),
+                    accountID: String(parts[2]),
+                    metric: metric
+                )
+                return
+            }
+        }
         if storageString.hasPrefix("harness:") {
             let id = String(storageString.dropFirst("harness:".count))
             if !id.isEmpty {

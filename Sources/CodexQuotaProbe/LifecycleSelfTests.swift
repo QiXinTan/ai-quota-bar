@@ -151,5 +151,72 @@ enum LifecycleSelfTests {
         let client = AntigravityQuotaClient(executableURL: fixture("agy-quota"))
         let groups = try await client.fetch()
         precondition(groups.first?.buckets.first?.remainingPercent == 75)
+
+        // Verify atomic per-invocation --log-file identity capture overrides stale cli.log on account switch!
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("agy-identity-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let staleCliRoot = dir.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: staleCliRoot, withIntermediateDirectories: true)
+        try "I1218 17:57:20.509562 1 server_oauth.go:382] applyAuthResult: email=stale-old@example.com, authMethod=consumer\n"
+            .write(to: staleCliRoot.appendingPathComponent("cli.log"), atomically: true, encoding: .utf8)
+
+        let modernCLI = dir.appendingPathComponent("agy-modern.sh")
+        let modernScript = """
+        #!/bin/sh
+        log_file=""
+        prev=""
+        for arg in "$@"; do
+            if [ "$prev" = "--log-file" ]; then log_file="$arg"; break; fi
+            prev="$arg"
+        done
+        [ -n "$log_file" ] || exit 1
+        [ "$log_file" != "/dev/null" ] || exit 2
+        printf 'I1220 13:28:17.803549 1 server_oauth.go:385] applyAuthResult: email=Fresh.Switched@Example.com, authMethod=consumer, quotaProject=\\n' >> "$log_file"
+        printf 'I1220 13:28:17.803571 1 server_oauth.go:403] OAuth: authenticated successfully as Fresh.Switched@Example.com\\n' >> "$log_file"
+        printf '%s\\n' '{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"name":"Weekly","window":"weekly","remaining_fraction":0.33,"reset_time":"2026-12-20T07:54:29Z"}]}]}}}'
+        """
+        try modernScript.write(to: modernCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: modernCLI.path)
+        let modernClient = AntigravityQuotaClient(executableURL: modernCLI, homeDirectory: dir)
+        let modernResult = try await modernClient.fetchWithIdentity()
+        precondition(modernResult.groups.first?.buckets.first?.remainingPercent == 33)
+        precondition(modernResult.account?.id == "fresh.switched@example.com")
+        precondition(modernResult.account?.surface == "cli")
+
+        // Verify fallback to legacy `--print /usage` ALSO captures per-invocation auth log identity!
+        let legacyCLI = dir.appendingPathComponent("agy-legacy.sh")
+        let legacyScript = """
+        #!/bin/sh
+        log_file=""
+        prev=""
+        for arg in "$@"; do
+            if [ "$prev" = "--log-file" ]; then log_file="$arg"; break; fi
+            prev="$arg"
+        done
+        case " $* " in
+            *' --print /usage '*)
+                if [ -n "$log_file" ] && [ "$log_file" != "/dev/null" ]; then
+                    printf 'I1220 13:30:00.100000 1 server_oauth.go:385] applyAuthResult: email=legacy-fresh@example.com, authMethod=consumer\\n' >> "$log_file"
+                fi
+                printf '%s\\n' '{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"name":"Weekly","window":"weekly","remaining_fraction":0.62,"reset_time":"2026-12-20T00:00:00Z"}]}]}}}'
+                exit 0
+                ;;
+            *) exit 2 ;;
+        esac
+        """
+        try legacyScript.write(to: legacyCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: legacyCLI.path)
+        let legacyClient = AntigravityQuotaClient(executableURL: legacyCLI, homeDirectory: dir)
+        let legacyResult = try await legacyClient.fetchWithIdentity()
+        precondition(legacyResult.groups.first?.buckets.first?.remainingPercent == 62)
+        precondition(legacyResult.account?.id == "legacy-fresh@example.com")
+
+        // Verify graceful fallback to cli.log when an older CLI/fixture writes no auth lines to --log-file
+        let silentClient = AntigravityQuotaClient(executableURL: fixture("agy-quota"), homeDirectory: dir)
+        let silentResult = try await silentClient.fetchWithIdentity()
+        precondition(silentResult.groups.first?.buckets.first?.remainingPercent == 75)
+        precondition(silentResult.account?.id == "stale-old@example.com")
     }
 }

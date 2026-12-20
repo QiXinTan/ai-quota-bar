@@ -8,13 +8,13 @@ final class DesktopWidgetController: NSObject, NSWindowDelegate {
     private static let widgetSize = NSSize(width: 164, height: 164)
 
     private let store: QuotaStore
-    private let onOpenPopover: (UsageProvider?) -> Void
+    private let onOpenPopover: (UsageProvider?, String?) -> Void
     private let onCustomizeWidget: () -> Void
     private var panel: DesktopWidgetPanel?
 
     init(
         store: QuotaStore,
-        onOpenPopover: @escaping (UsageProvider?) -> Void,
+        onOpenPopover: @escaping (UsageProvider?, String?) -> Void,
         onCustomizeWidget: @escaping () -> Void
     ) {
         self.store = store
@@ -147,8 +147,10 @@ final class DesktopWidgetController: NSObject, NSWindowDelegate {
                 onCustomizeWidget()
             case let .customHarness(id) where !store.customHarnesses.contains(where: { $0.id == id }):
                 onCustomizeWidget()
+            case let .accountSlot(providerRaw, accountID, _):
+                onOpenPopover(UsageProvider(rawValue: providerRaw), accountID)
             default:
-                onOpenPopover(provider(for: selection))
+                onOpenPopover(provider(for: selection), nil)
             }
             return
         }
@@ -200,6 +202,8 @@ final class DesktopWidgetController: NSObject, NSWindowDelegate {
             return .agy
         case .builtin(.active5h):
             return store.selectedTabProvider
+        case let .accountSlot(providerRaw, _, _):
+            return UsageProvider(rawValue: providerRaw)
         case .builtin(.nextAlarm), .builtin(.empty), .customHarness:
             return nil
         }
@@ -313,6 +317,21 @@ final class DesktopWidgetController: NSObject, NSWindowDelegate {
             item.state = current == option ? .on : .off
             sub.addItem(item)
         }
+
+        let accountSlots = store.availableAccountWidgetSlots()
+        if !accountSlots.isEmpty {
+            sub.addItem(.separator())
+            let header = NSMenuItem(title: "按账号单独绑定", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            sub.addItem(header)
+            for option in accountSlots {
+                let item = NSMenuItem(title: store.slotDisplayTitle(option), action: #selector(menuAssignSlot(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = SlotAssignmentBox(slotIndex: slotIndex, selection: option)
+                item.state = current == option ? .on : .off
+                sub.addItem(item)
+            }
+        }
         return sub
     }
 
@@ -334,7 +353,7 @@ final class DesktopWidgetController: NSObject, NSWindowDelegate {
     }
 
     @objc private func menuCustomizeWidget() { onCustomizeWidget() }
-    @objc private func menuOpenPopover() { onOpenPopover(nil) }
+    @objc private func menuOpenPopover() { onOpenPopover(nil, nil) }
     @objc private func menuRefreshAll() { store.refreshAllManual() }
     @objc private func menuSetDesktopLevel() { store.desktopWidgetFloating = false }
     @objc private func menuSetFloatingLevel() { store.desktopWidgetFloating = true }
@@ -495,8 +514,38 @@ private struct DesktopWidgetView: View {
         let healthPercent: Double?
         let accent: Color
         let badgeSymbol: String?
+        let accountSubTag: String?
+        let isEstimated: Bool
         let tooltip: String
         let isEmptySlot: Bool
+
+        init(
+            title: String,
+            symbolName: String,
+            brandIcon: BrandIcon?,
+            centerValueText: String?,
+            fillFraction: Double?,
+            healthPercent: Double?,
+            accent: Color,
+            badgeSymbol: String?,
+            accountSubTag: String? = nil,
+            isEstimated: Bool = false,
+            tooltip: String,
+            isEmptySlot: Bool
+        ) {
+            self.title = title
+            self.symbolName = symbolName
+            self.brandIcon = brandIcon
+            self.centerValueText = centerValueText
+            self.fillFraction = fillFraction
+            self.healthPercent = healthPercent
+            self.accent = accent
+            self.badgeSymbol = badgeSymbol
+            self.accountSubTag = accountSubTag
+            self.isEstimated = isEstimated
+            self.tooltip = tooltip
+            self.isEmptySlot = isEmptySlot
+        }
     }
 
     var body: some View {
@@ -615,45 +664,57 @@ private struct DesktopWidgetView: View {
             )
 
         case .builtin(.codexWeekly):
-            let pct = store.codexSnapshot.flatMap { $0.isWeeklyActive(at: now) ? $0.weeklyRemainingPercent : nil }
+            let activeID = store.activeAccountID(for: .codex)
+            let snap = store.codexSnapshot(forAccount: activeID)
+            let pct = snap.flatMap { $0.isWeeklyActive(at: now) ? $0.weeklyRemainingPercent : nil }
+            let acctLabel = activeID.map { " (\(store.accountShortLabel($0, for: .codex)))" } ?? ""
             return makeQuotaSlot(
                 title: "Codex", symbol: "terminal", brandIcon: .openai, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.72, green: 0.80, blue: 1.0), badge: nil,
-                detailPrefix: "Codex 每周"
+                detailPrefix: "Codex\(acctLabel) 每周"
             )
 
         case .builtin(.codex5h):
-            let pct = store.codexSnapshot.flatMap { $0.isFiveHourActive(at: now) ? $0.fiveHourRemainingPercent : nil }
+            let activeID = store.activeAccountID(for: .codex)
+            let snap = store.codexSnapshot(forAccount: activeID)
+            let pct = snap.flatMap { $0.isFiveHourActive(at: now) ? $0.fiveHourRemainingPercent : nil }
+            let acctLabel = activeID.map { " (\(store.accountShortLabel($0, for: .codex)))" } ?? ""
             return makeQuotaSlot(
                 title: "CX·5h", symbol: "terminal", brandIcon: .openai, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.65, green: 0.86, blue: 1.0), badge: "bolt.fill",
-                detailPrefix: "Codex 5 小时"
+                detailPrefix: "Codex\(acctLabel) 5 小时"
             )
 
         case .builtin(.claudeWeekly):
-            let pct = store.claudeSnapshot?.allModels(.weekly, at: now)?.remainingPercent
+            let activeID = store.activeAccountID(for: .claude)
+            let pct = store.claudeSnapshot(forAccount: activeID)?.allModels(.weekly, at: now)?.remainingPercent
+            let acctLabel = activeID.map { " (\(store.accountShortLabel($0, for: .claude)))" } ?? ""
             return makeQuotaSlot(
                 title: "Claude", symbol: "sparkles", brandIcon: .claude, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.96, green: 0.78, blue: 0.68), badge: nil,
-                detailPrefix: "Claude 每周"
+                detailPrefix: "Claude\(acctLabel) 每周"
             )
 
         case .builtin(.claude5h):
-            let pct = store.claudeSnapshot?.allModels(.fiveHours, at: now)?.remainingPercent
+            let activeID = store.activeAccountID(for: .claude)
+            let pct = store.claudeSnapshot(forAccount: activeID)?.allModels(.fiveHours, at: now)?.remainingPercent
+            let acctLabel = activeID.map { " (\(store.accountShortLabel($0, for: .claude)))" } ?? ""
             return makeQuotaSlot(
                 title: "CL·5h", symbol: "sparkles", brandIcon: .claude, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.98, green: 0.76, blue: 0.56), badge: "bolt.fill",
-                detailPrefix: "Claude 5 小时"
+                detailPrefix: "Claude\(acctLabel) 5 小时"
             )
 
         case .builtin(.claudeSonnet):
-            let pct = store.claudeSnapshot?.windows
+            let activeID = store.activeAccountID(for: .claude)
+            let pct = store.claudeSnapshot(forAccount: activeID)?.windows
                 .first { $0.period == .weekly && $0.scope != nil && $0.isCurrent(at: now) }?
                 .remainingPercent
+            let acctLabel = activeID.map { " (\(store.accountShortLabel($0, for: .claude)))" } ?? ""
             return makeQuotaSlot(
                 title: "Fable", symbol: "wand.and.stars", brandIcon: .claude, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.96, green: 0.74, blue: 0.84), badge: nil,
-                detailPrefix: "Claude Fable"
+                detailPrefix: "Claude\(acctLabel) Fable"
             )
 
         case .builtin(.agyWeekly):
@@ -664,15 +725,17 @@ private struct DesktopWidgetView: View {
                     badgeSymbol: nil, tooltip: "未检测到 Antigravity（右键或点击“自定义”可替换）", isEmptySlot: true
                 )
             }
-            let pct = store.currentAGYReading.flatMap { reading -> Double? in
+            let activeID = store.activeAccountID(for: .agy)
+            let pct = store.agyReading(forAccount: activeID, routedOnly: false).flatMap { reading -> Double? in
                 reading.groups.flatMap(\.activeBuckets)
                     .filter { $0.window == "weekly" && reading.isValid($0, now: now) }
                     .compactMap(\.remainingPercent).min()
             }
+            let acctLabel = activeID.map { " (\(store.accountShortLabel($0, for: .agy)))" } ?? ""
             return makeQuotaSlot(
                 title: "AGY", symbol: "atom", brandIcon: .antigravity, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.82, green: 0.76, blue: 1.0), badge: nil,
-                detailPrefix: "AGY 每周最低"
+                detailPrefix: "AGY\(acctLabel) 每周最低"
             )
 
         case .builtin(.agy5h):
@@ -683,27 +746,30 @@ private struct DesktopWidgetView: View {
                     badgeSymbol: nil, tooltip: "未检测到 Antigravity（右键或点击“自定义”可替换）", isEmptySlot: true
                 )
             }
-            let pct = store.currentAGYReading.flatMap { reading -> Double? in
+            let activeID = store.activeAccountID(for: .agy)
+            let pct = store.agyReading(forAccount: activeID, routedOnly: false).flatMap { reading -> Double? in
                 reading.groups.flatMap(\.activeBuckets)
                     .filter { $0.window == "5h" && reading.isValid($0, now: now) }
                     .compactMap(\.remainingPercent).min()
             }
+            let acctLabel = activeID.map { " (\(store.accountShortLabel($0, for: .agy)))" } ?? ""
             return makeQuotaSlot(
                 title: "AGY·5h", symbol: "atom", brandIcon: .antigravity, remainingPercent: pct, showUsed: showUsed,
                 accent: Color(red: 0.75, green: 0.82, blue: 1.0), badge: "bolt.fill",
-                detailPrefix: "AGY 5 小时"
+                detailPrefix: "AGY\(acctLabel) 5 小时"
             )
 
         case .builtin(.active5h):
             let target = store.selectedTabProvider
+            let activeID = store.activeAccountID(for: target)
             let pct: Double? = {
                 switch target {
                 case .codex:
-                    return store.codexSnapshot.flatMap { $0.isFiveHourActive(at: now) ? $0.fiveHourRemainingPercent : nil }
+                    return store.codexSnapshot(forAccount: activeID).flatMap { $0.isFiveHourActive(at: now) ? $0.fiveHourRemainingPercent : nil }
                 case .claude:
-                    return store.claudeSnapshot?.allModels(.fiveHours, at: now)?.remainingPercent
+                    return store.claudeSnapshot(forAccount: activeID)?.allModels(.fiveHours, at: now)?.remainingPercent
                 case .agy:
-                    guard let reading = store.currentAGYReading else { return nil }
+                    guard let reading = store.agyReading(forAccount: activeID, routedOnly: false) else { return nil }
                     return reading.groups.flatMap(\.activeBuckets)
                         .filter { $0.window == "5h" && reading.isValid($0, now: now) }
                         .compactMap(\.remainingPercent).min()
@@ -717,25 +783,98 @@ private struct DesktopWidgetView: View {
             )
 
         case .builtin(.codexCycleSpend):
-            let snap = store.codexSnapshot
-            let pres = store.cyclePresentation(for: .codex, period: .weekly, usedPercent: snap?.weeklyUsedPercent, resetsAt: snap?.weeklyResetsAt, now: now)
+            let activeID = store.activeAccountID(for: .codex)
+            let snap = store.codexSnapshot(forAccount: activeID)
+            let pres = store.cyclePresentation(for: .codex, period: .weekly, usedPercent: snap?.weeklyUsedPercent, resetsAt: snap?.weeklyResetsAt, accountID: activeID, now: now)
             return makeSpendSlot(provider: .codex, periodLabel: "本周", title: "CX·$", pres: pres, remainingPct: snap?.weeklyRemainingPercent, badge: nil)
 
         case .builtin(.claudeCycleSpend):
-            let win = store.claudeSnapshot?.allModels(.weekly, at: now)
-            let pres = store.cyclePresentation(for: .claude, period: .weekly, usedPercent: win?.usedPercent, resetsAt: win?.resetsAt, now: now)
+            let activeID = store.activeAccountID(for: .claude)
+            let win = store.claudeSnapshot(forAccount: activeID)?.allModels(.weekly, at: now)
+            let pres = store.cyclePresentation(for: .claude, period: .weekly, usedPercent: win?.usedPercent, resetsAt: win?.resetsAt, accountID: activeID, now: now)
             return makeSpendSlot(provider: .claude, periodLabel: "本周", title: "CL·$", pres: pres, remainingPct: win?.remainingPercent, badge: nil)
 
         case .builtin(.codex5hSpend):
-            let snap = store.codexSnapshot
+            let activeID = store.activeAccountID(for: .codex)
+            let snap = store.codexSnapshot(forAccount: activeID)
             let used = snap?.fiveHourRemainingPercent.map { max(0, 100 - $0) }
-            let pres = store.cyclePresentation(for: .codex, period: .fiveHours, usedPercent: used, resetsAt: snap?.fiveHourResetsAt, now: now)
+            let pres = store.cyclePresentation(for: .codex, period: .fiveHours, usedPercent: used, resetsAt: snap?.fiveHourResetsAt, accountID: activeID, now: now)
             return makeSpendSlot(provider: .codex, periodLabel: "5h", title: "CX5h$", pres: pres, remainingPct: snap?.fiveHourRemainingPercent, badge: "bolt.fill")
 
         case .builtin(.claude5hSpend):
-            let win = store.claudeSnapshot?.allModels(.fiveHours, at: now)
-            let pres = store.cyclePresentation(for: .claude, period: .fiveHours, usedPercent: win?.usedPercent, resetsAt: win?.resetsAt, now: now)
+            let activeID = store.activeAccountID(for: .claude)
+            let win = store.claudeSnapshot(forAccount: activeID)?.allModels(.fiveHours, at: now)
+            let pres = store.cyclePresentation(for: .claude, period: .fiveHours, usedPercent: win?.usedPercent, resetsAt: win?.resetsAt, accountID: activeID, now: now)
             return makeSpendSlot(provider: .claude, periodLabel: "5h", title: "CL5h$", pres: pres, remainingPct: win?.remainingPercent, badge: "bolt.fill")
+
+        case let .accountSlot(providerRaw, accountID, metric):
+            guard let provider = UsageProvider(rawValue: providerRaw) else {
+                return RingSlot(
+                    title: "账号", symbolName: "person.circle", brandIcon: nil, centerValueText: "—",
+                    fillFraction: nil, healthPercent: nil, accent: .white.opacity(0.25),
+                    badgeSymbol: nil, tooltip: "无效账号槽位（点击可重新配置）", isEmptySlot: true
+                )
+            }
+            let shortName = store.accountShortLabel(accountID, for: provider)
+            let widgetTag = store.accountWidgetTag(accountID, for: provider)
+            let isLive = store.isAccountActive(accountID, for: provider)
+            let stateWord = isLive ? "活跃" : "缓存"
+            let baseAccent: Color = {
+                switch provider {
+                case .codex: return metric == .fiveHours ? Color(red: 0.65, green: 0.86, blue: 1.0) : Color(red: 0.72, green: 0.80, blue: 1.0)
+                case .claude: return metric == .fiveHours ? Color(red: 0.98, green: 0.76, blue: 0.56) : Color(red: 0.96, green: 0.78, blue: 0.68)
+                case .agy: return metric == .fiveHours ? Color(red: 0.75, green: 0.82, blue: 1.0) : Color(red: 0.82, green: 0.76, blue: 1.0)
+                }
+            }()
+            if metric == .cycleSpend {
+                let (usedPct, remPct, resetsAt): (Double?, Double?, Date?) = {
+                    switch provider {
+                    case .codex:
+                        let s = store.codexSnapshot(forAccount: accountID)
+                        return (s?.weeklyUsedPercent, s?.weeklyRemainingPercent, s?.weeklyResetsAt)
+                    case .claude:
+                        let w = store.claudeSnapshot(forAccount: accountID)?.allModels(.weekly, at: now)
+                        return (w?.usedPercent, w?.remainingPercent, w?.resetsAt)
+                    case .agy:
+                        let r = store.agyReading(forAccount: accountID, routedOnly: false)
+                        let rem = r?.groups.flatMap(\.activeBuckets)
+                            .filter { $0.window == "weekly" && (r?.isValid($0, now: now) ?? false) }
+                            .compactMap(\.remainingPercent).min()
+                        let res = store.cycleWindowBounds(for: .agy, period: .weekly, accountID: accountID, now: now)?.resetsAt
+                        return (rem.map { max(0, 100 - $0) }, rem, res)
+                    }
+                }()
+                let pres = store.cyclePresentation(for: provider, period: .weekly, usedPercent: usedPct, resetsAt: resetsAt, accountID: accountID, now: now)
+                return makeSpendSlot(
+                    provider: provider,
+                    periodLabel: "[\(shortName)] 本周",
+                    title: widgetTag,
+                    pres: pres,
+                    remainingPct: remPct,
+                    badge: nil,
+                    accountSubTag: widgetTag
+                )
+            }
+            let qPeriod: QuotaWindowPeriod = metric == .fiveHours ? .fiveHours : .weekly
+            let proj: QuotaWindowProjection
+            switch provider {
+            case .codex: proj = store.codexProjection(forAccount: accountID, period: qPeriod, now: now)
+            case .claude: proj = store.claudeProjection(forAccount: accountID, period: qPeriod, now: now)
+            case .agy: proj = store.agyProjection(forAccount: accountID, period: qPeriod, now: now)
+            }
+            return makeQuotaSlot(
+                title: widgetTag,
+                symbol: "person.circle",
+                brandIcon: BrandIcon.forProvider(provider),
+                remainingPercent: proj.effectiveRemainingPercent,
+                showUsed: showUsed && !proj.isEstimated,
+                accent: proj.isEstimated ? Color(red: 0.48, green: 0.90, blue: 0.78) : (isLive ? baseAccent : baseAccent.opacity(0.75)),
+                badge: metric == .fiveHours ? "bolt.fill" : nil,
+                accountSubTag: widgetTag,
+                isEstimated: proj.isEstimated,
+                customTooltip: "\(provider.shortTitle) [\(shortName)·\(stateWord)] \(proj.detailExplanation)",
+                detailPrefix: "\(provider.shortTitle) [\(shortName)·\(stateWord)] \(metric == .fiveHours ? "5 小时" : "每周")"
+            )
 
         case .builtin(.nextAlarm):
             guard let next = store.nearestUpcomingAlarm else {
@@ -821,20 +960,31 @@ private struct DesktopWidgetView: View {
         showUsed: Bool,
         accent: Color,
         badge: String?,
+        accountSubTag: String? = nil,
+        isEstimated: Bool = false,
+        customTooltip: String? = nil,
         detailPrefix: String
     ) -> RingSlot {
         let shownPercent = remainingPercent.map { showUsed ? max(0, min(100, 100 - $0)) : $0 }
         let modeWord = showUsed ? "已用" : "剩余"
-        let tip = remainingPercent.map { _ in "\(detailPrefix)\(modeWord) \(QuotaFormatters.percent(shownPercent!))" } ?? "\(detailPrefix)暂无数据"
+        let tip = customTooltip
+            ?? (remainingPercent.map { _ in "\(detailPrefix)\(modeWord) \(QuotaFormatters.percent(shownPercent!))" } ?? "\(detailPrefix)暂无数据")
+        let valueText: String = {
+            guard let shownPercent else { return "—" }
+            let num = QuotaFormatters.compactPercentNumber(shownPercent)
+            return isEstimated ? "~\(num)" : num
+        }()
         return RingSlot(
             title: title,
             symbolName: symbol,
             brandIcon: brandIcon,
-            centerValueText: shownPercent.map { QuotaFormatters.compactPercentNumber($0) } ?? "—",
+            centerValueText: valueText,
             fillFraction: shownPercent.map { max(0, min(1, $0 / 100.0)) },
             healthPercent: remainingPercent,
             accent: accent,
             badgeSymbol: badge,
+            accountSubTag: accountSubTag,
+            isEstimated: isEstimated,
             tooltip: tip,
             isEmptySlot: false
         )
@@ -846,7 +996,8 @@ private struct DesktopWidgetView: View {
         title: String,
         pres: QuotaStore.CycleUsagePresentation,
         remainingPct: Double?,
-        badge: String?
+        badge: String?,
+        accountSubTag: String? = nil
     ) -> RingSlot {
         let fraction: Double? = {
             if let cap = pres.effectiveMaxUSD, cap > 0 {
@@ -869,6 +1020,7 @@ private struct DesktopWidgetView: View {
             healthPercent: remainingPct,
             accent: Color(red: 0.56, green: 0.90, blue: 0.80),
             badgeSymbol: badge,
+            accountSubTag: accountSubTag,
             tooltip: tip,
             isEmptySlot: false
         )
@@ -907,7 +1059,12 @@ private struct WidgetRingCell: View {
             if slot.fillFraction != nil {
                 Circle()
                     .trim(from: 0, to: fraction)
-                    .stroke(ringColor, style: StrokeStyle(lineWidth: 5.5, lineCap: .round))
+                    .stroke(
+                        ringColor,
+                        style: slot.isEstimated
+                            ? StrokeStyle(lineWidth: 5.5, lineCap: .round, dash: [5, 3.5])
+                            : StrokeStyle(lineWidth: 5.5, lineCap: .round)
+                    )
                     .rotationEffect(.degrees(-90))
                     .animation(.easeOut(duration: 0.45), value: fraction)
             }
@@ -930,6 +1087,25 @@ private struct WidgetRingCell: View {
                     .font(.system(size: 8.5, weight: .bold))
                     .foregroundStyle(Color.white.opacity(0.88))
                     .offset(y: -4.5)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let subTag = slot.accountSubTag, !subTag.isEmpty, labelMode == .iconAndValue {
+                Text(subTag)
+                    .font(.system(size: 7.2, weight: .bold, design: .rounded))
+                    .foregroundStyle(Color.white.opacity(0.92))
+                    .lineLimit(1)
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1)
+                    .background(
+                        Capsule()
+                            .fill(Color.black.opacity(0.58))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.5)
+                            )
+                    )
+                    .offset(y: 4.5)
             }
         }
         .scaleEffect(hovered ? 1.04 : 1.0)
