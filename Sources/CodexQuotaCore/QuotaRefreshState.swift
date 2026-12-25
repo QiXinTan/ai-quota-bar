@@ -3,15 +3,24 @@ import Foundation
 public struct QuotaRefreshState {
     private static let retention: TimeInterval = 15 * 60
     private let refreshInterval: TimeInterval
+    private let initialFailureBackoff: TimeInterval
+    private let maxBackoffInterval: TimeInterval
     private let startedAt: Date
     public private(set) var lastValue: String?
     public private(set) var lastSuccessAt: Date?
     public private(set) var nextAttemptAt: Date?
     private var failureCount = 0
 
-    public init(now: Date = Date(), refreshInterval: TimeInterval = 5 * 60) {
+    public init(
+        now: Date = Date(),
+        refreshInterval: TimeInterval = 5 * 60,
+        initialFailureBackoff: TimeInterval? = nil,
+        maxBackoffInterval: TimeInterval = 30 * 60
+    ) {
         startedAt = now
         self.refreshInterval = refreshInterval
+        self.initialFailureBackoff = initialFailureBackoff ?? refreshInterval
+        self.maxBackoffInterval = maxBackoffInterval
     }
 
     public mutating func recordAttempt(now: Date = Date()) {
@@ -27,7 +36,7 @@ public struct QuotaRefreshState {
 
     public mutating func recordFailure(now: Date = Date()) {
         failureCount = min(failureCount + 1, 4)
-        let delay = min(refreshInterval * Double(1 << (failureCount - 1)), 30 * 60)
+        let delay = min(initialFailureBackoff * Double(1 << (failureCount - 1)), maxBackoffInterval)
         nextAttemptAt = now.addingTimeInterval(delay)
     }
 

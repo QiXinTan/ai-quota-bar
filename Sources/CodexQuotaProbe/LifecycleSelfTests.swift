@@ -71,6 +71,19 @@ enum LifecycleSelfTests {
         state.recordSuccess(value: "0", now: failedAt.addingTimeInterval(1261))
         precondition(state.displayValue(now: failedAt.addingTimeInterval(2160)) == "0")
         precondition(state.displayValue(now: failedAt.addingTimeInterval(2161)) == "—")
+
+        // Verify custom shorter AGY backoff schedule (90s -> 180s -> 360s -> 600s cap).
+        var agyState = QuotaRefreshState(now: now, refreshInterval: 300, initialFailureBackoff: 90, maxBackoffInterval: 600)
+        var agyFailedAt = now
+        for delay: TimeInterval in [90, 180, 360, 600, 600] {
+            agyState.recordFailure(now: agyFailedAt)
+            precondition(!agyState.shouldRefresh(now: agyFailedAt.addingTimeInterval(delay - 1)))
+            precondition(agyState.shouldRefresh(now: agyFailedAt.addingTimeInterval(delay)))
+            agyFailedAt = agyFailedAt.addingTimeInterval(delay + 10)
+        }
+        agyState.recordSuccess(now: agyFailedAt)
+        precondition(!agyState.shouldRefresh(now: agyFailedAt.addingTimeInterval(299)))
+        precondition(agyState.shouldRefresh(now: agyFailedAt.addingTimeInterval(300)))
     }
 
     private static func testSingleInstanceAndRelease() throws {
@@ -218,5 +231,87 @@ enum LifecycleSelfTests {
         let silentResult = try await silentClient.fetchWithIdentity()
         precondition(silentResult.groups.first?.buckets.first?.remainingPercent == 75)
         precondition(silentResult.account?.id == "stale-old@example.com")
+
+        // Verify transient auth/TLS timeout on attempt 1 retries `usage --json` cleanly WITHOUT falling back to `--print /usage`.
+        let retryCounter = dir.appendingPathComponent("retry-count.txt")
+        let retryCLI = dir.appendingPathComponent("agy-retry-once.sh")
+        let retryScript = """
+        #!/bin/sh
+        case " $* " in
+            *' --print '*) echo "unexpected legacy fallback" >&2; exit 99 ;;
+        esac
+        log_file=""
+        prev=""
+        for arg in "$@"; do
+            if [ "$prev" = "--log-file" ]; then log_file="$arg"; break; fi
+            prev="$arg"
+        done
+        count=0
+        if [ -f "\(retryCounter.path)" ]; then count=$(cat "\(retryCounter.path)"); fi
+        count=$((count + 1))
+        echo "$count" > "\(retryCounter.path)"
+        if [ "$count" -eq 1 ]; then
+            echo "Error: timed out waiting for authentication" >&2
+            exit 1
+        fi
+        printf 'I1225 10:50:00.000000 1 server_oauth.go:390] applyAuthResult: email=recovered@example.com, authMethod=consumer\\n' >> "$log_file"
+        printf '%s\\n' '{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"name":"Weekly","window":"weekly","remaining_fraction":0.91,"reset_time":"2026-12-26T21:54:26Z"}]}]}}}'
+        """
+        try retryScript.write(to: retryCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: retryCLI.path)
+        let retryClient = AntigravityQuotaClient(executableURL: retryCLI, homeDirectory: dir)
+        let retryResult = try await retryClient.fetchWithIdentity()
+        precondition(retryResult.groups.first?.buckets.first?.remainingPercent == 91)
+        precondition(retryResult.account?.id == "recovered@example.com")
+        precondition((try? String(contentsOf: retryCounter, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)) == "2")
+
+        // Verify persistent transient timeout surfaces descriptive AGY timeout message and skips legacy `--print /usage`.
+        let failCounter = dir.appendingPathComponent("fail-count.txt")
+        let alwaysTimeoutCLI = dir.appendingPathComponent("agy-always-timeout.sh")
+        let alwaysTimeoutScript = """
+        #!/bin/sh
+        case " $* " in
+            *' --print '*) echo "999" > "\(failCounter.path)"; exit 99 ;;
+        esac
+        count=0
+        if [ -f "\(failCounter.path)" ]; then count=$(cat "\(failCounter.path)"); fi
+        count=$((count + 1))
+        echo "$count" > "\(failCounter.path)"
+        echo "Error: timed out waiting for authentication" >&2
+        exit 1
+        """
+        try alwaysTimeoutScript.write(to: alwaysTimeoutCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: alwaysTimeoutCLI.path)
+        let alwaysTimeoutClient = AntigravityQuotaClient(executableURL: alwaysTimeoutCLI, homeDirectory: dir)
+        do {
+            _ = try await alwaysTimeoutClient.fetchWithIdentity()
+            preconditionFailure("Persistent AGY auth timeout should throw")
+        } catch let QuotaError.server(message) {
+            precondition(message.contains("超时"), "Expected descriptive timeout message, got: \(message)")
+        }
+        precondition((try? String(contentsOf: failCounter, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)) == "2")
+
+        // Verify not-logged-in error fails fast on attempt 1 without retry or legacy fallback.
+        let authCounter = dir.appendingPathComponent("auth-count.txt")
+        let loggedOutCLI = dir.appendingPathComponent("agy-logged-out.sh")
+        let loggedOutScript = """
+        #!/bin/sh
+        count=0
+        if [ -f "\(authCounter.path)" ]; then count=$(cat "\(authCounter.path)"); fi
+        count=$((count + 1))
+        echo "$count" > "\(authCounter.path)"
+        echo "Error: You are not logged into Antigravity." >&2
+        exit 1
+        """
+        try loggedOutScript.write(to: loggedOutCLI, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: loggedOutCLI.path)
+        let loggedOutClient = AntigravityQuotaClient(executableURL: loggedOutCLI, homeDirectory: dir)
+        do {
+            _ = try await loggedOutClient.fetchWithIdentity()
+            preconditionFailure("Logged-out AGY CLI should throw")
+        } catch let QuotaError.server(message) {
+            precondition(message.contains("未登录"), "Expected login prompt, got: \(message)")
+        }
+        precondition((try? String(contentsOf: authCounter, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)) == "1")
     }
 }

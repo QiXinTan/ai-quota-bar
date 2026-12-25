@@ -357,7 +357,7 @@ final class QuotaStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(agyMethod.rawValue, forKey: Self.agyMethodKey)
             agyError = nil
-            agyCommandRefreshState = QuotaRefreshState(refreshInterval: 5 * 60)
+            agyCommandRefreshState = Self.makeAGYCommandRefreshState()
             notifyMenuBarChanged()
         }
     }
@@ -475,9 +475,13 @@ final class QuotaStore: ObservableObject {
     private let costScanner = LocalUsageCostScanner()
     private var dashboardServer: LocalDashboardServer?
 
+    private static func makeAGYCommandRefreshState() -> QuotaRefreshState {
+        QuotaRefreshState(refreshInterval: 5 * 60, initialFailureBackoff: 90, maxBackoffInterval: 10 * 60)
+    }
+
     private var codexRefreshState = QuotaRefreshState(refreshInterval: 5 * 60)
     private var claudeRefreshState = QuotaRefreshState(refreshInterval: 5 * 60)
-    private var agyCommandRefreshState = QuotaRefreshState(refreshInterval: 5 * 60)
+    private var agyCommandRefreshState = QuotaStore.makeAGYCommandRefreshState()
     private var lastAGYAutoFetchAt: Date?
     private var lastAGYCommandAttemptAt: Date?
     private var agyDesktopRPCLive = false
@@ -777,7 +781,7 @@ final class QuotaStore: ObservableObject {
         loadCycleUsagesForSelectedProvider(force: false)
 
         // Immediately query running Antigravity localhost RPC (~15ms) instead of waiting behind heavy disk scans.
-        refreshAGYAutoIfRunning(force: switchedLive.contains(.agy), minInterval: 10)
+        refreshAGYAutoIfRunning(force: switchedLive.contains(.agy), minInterval: 10, fromUserOpen: true)
         refreshCodex(force: switchedLive.contains(.codex))
         refreshClaude(manual: false, live: false, force: switchedLive.contains(.claude))
 
@@ -796,7 +800,7 @@ final class QuotaStore: ObservableObject {
         guard selectedTabProvider != provider else { return }
         selectedTabProvider = provider
         if provider == .agy {
-            refreshAGYAutoIfRunning(force: false, minInterval: 10)
+            refreshAGYAutoIfRunning(force: false, minInterval: 10, fromUserOpen: true)
         }
         loadSelectedCostOnDemand(force: false)
         loadCycleUsagesForSelectedProvider(force: false)
@@ -1159,7 +1163,7 @@ final class QuotaStore: ObservableObject {
                 promotePrimary: shouldPromotePrimary
             ) || desktopSwitched {
                 switched.insert(.agy)
-                agyCommandRefreshState = QuotaRefreshState(refreshInterval: 5 * 60)
+                agyCommandRefreshState = Self.makeAGYCommandRefreshState()
                 lastAGYAutoFetchAt = nil
                 lastAGYCommandAttemptAt = nil
             }
@@ -1190,7 +1194,7 @@ final class QuotaStore: ObservableObject {
                     promotePrimary: promoteFromCLI
                 ) {
                     switched.insert(.agy)
-                    agyCommandRefreshState = QuotaRefreshState(refreshInterval: 5 * 60)
+                    agyCommandRefreshState = Self.makeAGYCommandRefreshState()
                     lastAGYAutoFetchAt = nil
                     lastAGYCommandAttemptAt = nil
                 }
@@ -2162,13 +2166,11 @@ final class QuotaStore: ObservableObject {
         return quotaChanged
     }
 
-    private func shouldRunAGYCommandAuto(force: Bool, now: Date) -> Bool {
+    private func shouldRunAGYCommandAuto(force: Bool, fromUserOpen: Bool = false, now: Date) -> Bool {
         guard agyClient.isAvailable, agyMethod != .desktop else { return false }
         if force { return true }
-        if agyError != nil && !agyCommandRefreshState.shouldRefresh(now: now) {
-            return false
-        }
-        if let lastAttempt = lastAGYCommandAttemptAt, now.timeIntervalSince(lastAttempt) < 60 {
+        let minRetryGap: TimeInterval = fromUserOpen ? 20 : 60
+        if let lastAttempt = lastAGYCommandAttemptAt, now.timeIntervalSince(lastAttempt) < minRetryGap {
             return false
         }
         let activeID = activeAccountID(for: .agy) ?? activeAGYCLIAccountID
@@ -2180,23 +2182,39 @@ final class QuotaStore: ObservableObject {
                 bucket.resetsAt.map { $0 <= now } ?? false
             }
         } ?? true
-        if !needsResetRefresh && !agyCommandRefreshState.shouldRefresh(now: now) {
+        // When the user explicitly opens the popover or switches to the AGY tab, bypass background failure backoff
+        // (while still honoring the 20s anti-spam guard) if the last attempt failed, a reset passed, or cache is >= 3m old.
+        if fromUserOpen {
+            if agyError != nil || needsResetRefresh { return true }
+            if let current, now.timeIntervalSince(current.checkedAt) >= 3 * 60 { return true }
+        }
+        if agyError != nil && !agyCommandRefreshState.shouldRefresh(now: now) {
             return false
         }
-        if let current, !needsResetRefresh, now.timeIntervalSince(current.checkedAt) < 5 * 60 {
+        // Grant a 35s scheduling grace window on the 5-minute background timer (which has 30s tolerance)
+        // and use a 4m15s freshness floor so 15–35s CLI runs never cause every second 5-minute tick to skip.
+        let timerGrace: TimeInterval = 35
+        if !needsResetRefresh && !agyCommandRefreshState.shouldRefresh(now: now.addingTimeInterval(timerGrace)) {
+            return false
+        }
+        if let current, !needsResetRefresh, now.timeIntervalSince(current.checkedAt) < (4 * 60 + 15) {
             return false
         }
         return true
     }
 
-    private func refreshAGYAutoIfRunning(force: Bool = false, minInterval: TimeInterval = 120) {
+    private func refreshAGYAutoIfRunning(
+        force: Bool = false,
+        minInterval: TimeInterval = 120,
+        fromUserOpen: Bool = false
+    ) {
         guard !isTerminating, agyTask == nil, showsAntigravity else { return }
         let now = Date()
         let method = agyMethod
         let desktopRunning = Self.isAGYDesktopRunning
         guard desktopRunning || agyClient.isAvailable else { return }
 
-        let wantsCLIAutoFallback = shouldRunAGYCommandAuto(force: force, now: now)
+        let wantsCLIAutoFallback = shouldRunAGYCommandAuto(force: force, fromUserOpen: fromUserOpen, now: now)
         if method == .command {
             guard wantsCLIAutoFallback else { return }
         } else {
@@ -2241,14 +2259,15 @@ final class QuotaStore: ObservableObject {
 
             // 2. If local RPC isn't available (e.g. Antigravity Desktop v2.41+ removed --csrf_token) or CLI mode is selected,
             // fall back automatically to the official `agy usage --json` CLI command with 5-minute / backoff throttling.
-            if results.isEmpty, let self, self.shouldRunAGYCommandAuto(force: force, now: Date()) {
+            if results.isEmpty, let self, self.shouldRunAGYCommandAuto(force: force, fromUserOpen: fromUserOpen, now: Date()) {
                 let attemptNow = Date()
                 self.lastAGYCommandAttemptAt = attemptNow
                 self.agyCommandRefreshState.recordAttempt(now: attemptNow)
                 do {
                     let cmd = try await agyClient.fetchWithIdentity()
                     results.append((cmd, "CLI 实时"))
-                    self.agyCommandRefreshState.recordSuccess(now: Date())
+                    // Anchor next refresh window to attempt start so slow CLI calls don't drift past the next 5-minute timer tick.
+                    self.agyCommandRefreshState.recordSuccess(now: attemptNow)
                 } catch is CancellationError {
                     return
                 } catch {
@@ -2327,14 +2346,14 @@ final class QuotaStore: ObservableObject {
                         self?.lastAGYCommandAttemptAt = attemptNow
                         self?.agyCommandRefreshState.recordAttempt(now: attemptNow)
                         let cmd = try await agyClient.fetchWithIdentity()
-                        self?.agyCommandRefreshState.recordSuccess(now: Date())
+                        self?.agyCommandRefreshState.recordSuccess(now: attemptNow)
                         results.append((cmd, "CLI 实时"))
                     } else if wantsCLI && agyClient.isAvailable {
                         let attemptNow = Date()
                         self?.lastAGYCommandAttemptAt = attemptNow
                         self?.agyCommandRefreshState.recordAttempt(now: attemptNow)
                         if let cmd = try? await agyClient.fetchWithIdentity() {
-                            self?.agyCommandRefreshState.recordSuccess(now: Date())
+                            self?.agyCommandRefreshState.recordSuccess(now: attemptNow)
                             results.append((cmd, "CLI 实时"))
                         }
                     }
@@ -2343,7 +2362,7 @@ final class QuotaStore: ObservableObject {
                     self?.lastAGYCommandAttemptAt = attemptNow
                     self?.agyCommandRefreshState.recordAttempt(now: attemptNow)
                     let cmd = try await agyClient.fetchWithIdentity()
-                    self?.agyCommandRefreshState.recordSuccess(now: Date())
+                    self?.agyCommandRefreshState.recordSuccess(now: attemptNow)
                     results.append((cmd, "CLI 实时"))
                 }
                 guard !Task.isCancelled else { return }

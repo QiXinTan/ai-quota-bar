@@ -1523,7 +1523,7 @@ public actor LocalUsageCostScanner {
             return "Opus"
         }
         let claudeOnly = models.allSatisfy {
-            $0.hasPrefix("claude") || $0.contains("opus") || $0.contains("sonnet") || $0.contains("haiku") || $0.contains("fable")
+            $0.hasPrefix("claude") || $0.contains("opus") || $0.contains("sonnet") || $0.contains("haiku") || $0.contains("fable") || $0.contains("mythos")
         }
         if claudeOnly {
             return models.contains(where: { $0.contains("opus") }) ? "Opus / Claude" : "Claude"
@@ -1542,6 +1542,7 @@ public actor LocalUsageCostScanner {
             || lower.contains("sonnet")
             || lower.contains("haiku")
             || lower.contains("fable")
+            || lower.contains("mythos")
             || lower.hasPrefix("gpt")
             || lower.hasPrefix("openai")
     }
@@ -1783,6 +1784,9 @@ public actor LocalUsageCostScanner {
             let cache_creation_input_tokens: Int64?
             let output_tokens: Int64?
             let cache_creation: CacheCreation?
+            let speed: String?
+            let inference_geo: String?
+            let service_tier: String?
         }
 
         struct CacheCreation: Decodable {
@@ -2301,6 +2305,24 @@ public actor LocalUsageCostScanner {
             guard input > 0 || cacheRead > 0 || effectiveCw5m > 0 || cw1h > 0 || output > 0 else { return }
             guard let ts else { return }
 
+            let modelLower = (model ?? "").lowercased()
+            let strippedModel = modelLower.replacingOccurrences(of: #"\[[^\]]+\]$"#, with: "", options: .regularExpression)
+            let totalPromptTokens = input + cacheRead + effectiveCw5m + cw1h
+            var rateMultiplier = 1.0
+            if (strippedModel.hasPrefix("claude-haiku-5-5") || strippedModel.hasPrefix("claude-haiku-5.5")),
+               totalPromptTokens > 100_000 {
+                rateMultiplier *= 5.0
+            }
+            if usage.speed?.lowercased() == "fast", !strippedModel.hasSuffix("-fast") {
+                rateMultiplier *= 2.0
+            }
+            if usage.inference_geo?.lowercased() == "us" {
+                rateMultiplier *= 1.1
+            }
+            if usage.service_tier?.lowercased() == "batch" {
+                rateMultiplier *= 0.5
+            }
+
             let event = UsageEvent(
                 timestamp: ts,
                 model: (model?.isEmpty == false) ? model : nil,
@@ -2308,7 +2330,9 @@ public actor LocalUsageCostScanner {
                 cachedInput: cacheRead,
                 cacheWrite5m: effectiveCw5m,
                 cacheWrite1h: cw1h,
-                output: output
+                output: output,
+                inputMultiplier: rateMultiplier,
+                outputMultiplier: rateMultiplier
             )
             if let messageID = message.id, !messageID.isEmpty {
                 if let existing = byMessageID[messageID] {
@@ -2389,6 +2413,8 @@ public actor LocalUsageCostScanner {
                 cacheWrite5m: event.cacheWrite5m,
                 cacheWrite1h: event.cacheWrite1h,
                 output: event.output,
+                inputMultiplier: event.inputMultiplier,
+                outputMultiplier: event.outputMultiplier,
                 latencyMs: latencyMs,
                 firstTokenMs: firstTokenMs,
                 isExactTiming: false
@@ -3272,16 +3298,18 @@ public actor LocalUsageCostScanner {
         )
     }
 
-    /// Reference Standard USD rates per 1M tokens (2026-12-15 catalog, incl. GPT-6.3 Astra).
+    /// Reference Standard USD rates per 1M tokens (2026-12-22 catalog, incl. Claude Opus/Sonnet 5.6, Haiku 5.5, GPT-6.3 Astra).
     private static func ratesForModel(_ rawModel: String) -> TokenRates? {
         var normalized = rawModel
             .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"\[[^\]]+\]$"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"(-\d{4}-\d{2}-\d{2}|-\d{8})$"#, with: "", options: .regularExpression)
 
         var tierMultiplier = 1.0
         if normalized.hasSuffix("-fast") {
             normalized = String(normalized.dropLast("-fast".count))
+                .replacingOccurrences(of: #"(-\d{4}-\d{2}-\d{2}|-\d{8})$"#, with: "", options: .regularExpression)
             tierMultiplier = 2.0
         }
 
@@ -3323,23 +3351,48 @@ public actor LocalUsageCostScanner {
             break
         }
 
-        if normalized.hasPrefix("claude-fable-5-2") || normalized.hasPrefix("claude-fable-5.2") {
+        // Anthropic Claude official pricing (2026-12-22): https://platform.claude.com/docs/en/about-claude/pricing
+        if normalized.hasPrefix("claude-fable-5-2") || normalized.hasPrefix("claude-fable-5.2")
+            || normalized.hasPrefix("claude-mythos-5-2") || normalized.hasPrefix("claude-mythos-5.2") {
             return TokenRates(input: 8.00, cacheRead: 0.20, cacheWrite5m: 10.00, cacheWrite1h: 16.00, output: 40.00)
         }
-        if normalized.hasPrefix("claude-fable") {
+        if normalized.hasPrefix("claude-fable-5-1") || normalized.hasPrefix("claude-fable-5.1")
+            || normalized.hasPrefix("claude-mythos-5-1") || normalized.hasPrefix("claude-mythos-5.1") {
             return TokenRates(input: 10.00, cacheRead: 0.25, cacheWrite5m: 12.50, cacheWrite1h: 20.00, output: 50.00)
         }
-        if normalized.hasPrefix("claude-opus-5-5") || normalized.hasPrefix("claude-opus-5.5") {
-            return TokenRates(input: 5.00, cacheRead: 0.20, cacheWrite5m: 6.25, cacheWrite1h: 10.00, output: 25.00)
+        if normalized.hasPrefix("claude-fable-5") || normalized.hasPrefix("claude-mythos-5") {
+            return TokenRates(input: 10.00, cacheRead: 1.00, cacheWrite5m: 12.50, cacheWrite1h: 20.00, output: 50.00)
         }
-        if normalized.hasPrefix("claude-opus-5") || normalized.hasPrefix("claude-opus-4-6") || normalized.hasPrefix("claude-opus-4-5") {
+        if normalized.hasPrefix("claude-fable") || normalized.hasPrefix("claude-mythos") {
+            return TokenRates(input: 10.00, cacheRead: 0.25, cacheWrite5m: 12.50, cacheWrite1h: 20.00, output: 50.00)
+        }
+        if normalized.hasPrefix("claude-opus-5-6") || normalized.hasPrefix("claude-opus-5.6")
+            || normalized.hasPrefix("claude-opus-5-5") || normalized.hasPrefix("claude-opus-5.5") {
+            return TokenRates(input: 4.00, cacheRead: 0.20, cacheWrite5m: 5.00, cacheWrite1h: 8.00, output: 20.00)
+        }
+        if normalized.hasPrefix("claude-opus-5")
+            || normalized.hasPrefix("claude-opus-4-8") || normalized.hasPrefix("claude-opus-4.8")
+            || normalized.hasPrefix("claude-opus-4-7") || normalized.hasPrefix("claude-opus-4.7")
+            || normalized.hasPrefix("claude-opus-4-6") || normalized.hasPrefix("claude-opus-4.6")
+            || normalized.hasPrefix("claude-opus-4-5") || normalized.hasPrefix("claude-opus-4.5") {
             return TokenRates(input: 5.00, cacheRead: 0.50, cacheWrite5m: 6.25, cacheWrite1h: 10.00, output: 25.00)
         }
         if normalized.hasPrefix("claude-opus-4") || normalized.hasPrefix("claude-3-opus") {
             return TokenRates(input: 15.00, cacheRead: 1.50, cacheWrite5m: 18.75, cacheWrite1h: 30.00, output: 75.00)
         }
+        if normalized.hasPrefix("claude-sonnet-5-6") || normalized.hasPrefix("claude-sonnet-5.6")
+            || normalized.hasPrefix("claude-sonnet-5-5") || normalized.hasPrefix("claude-sonnet-5.5") {
+            return TokenRates(input: 2.00, cacheRead: 0.10, cacheWrite5m: 2.50, cacheWrite1h: 4.00, output: 10.00)
+        }
+        if normalized.hasPrefix("claude-sonnet-5") {
+            return TokenRates(input: 2.00, cacheRead: 0.20, cacheWrite5m: 2.50, cacheWrite1h: 4.00, output: 10.00)
+        }
         if normalized.hasPrefix("claude-sonnet") || normalized.hasPrefix("claude-3-7-sonnet") || normalized.hasPrefix("claude-3-5-sonnet") {
             return TokenRates(input: 3.00, cacheRead: 0.30, cacheWrite5m: 3.75, cacheWrite1h: 6.00, output: 15.00)
+        }
+        if normalized.hasPrefix("claude-haiku-5-5") || normalized.hasPrefix("claude-haiku-5.5") {
+            // Base rates for prompts <= 100K tokens; > 100K applies a 5x multiplier in parseClaudeSession.
+            return TokenRates(input: 0.10, cacheRead: 0.01, cacheWrite5m: 0.125, cacheWrite1h: 0.20, output: 0.50)
         }
         if normalized.hasPrefix("claude-haiku-4") {
             return TokenRates(input: 1.00, cacheRead: 0.10, cacheWrite5m: 1.25, cacheWrite1h: 2.00, output: 5.00)

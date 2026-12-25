@@ -35,7 +35,7 @@
 - **多平台额度一屏掌握**：
   - **Codex**：支持账户接口 (`wham/usage`)、`codex app-server` 及 `~/.codex/sessions/**/*.jsonl` 本机毫秒级基线兜底；无需强制开启桌面端即可读数。
   - **Claude**：支持桌面版缓存读取（含 Zstandard 解压）及钥匙串授权实时刷新，自动区分全部模型与子额度窗口。
-  - **Antigravity (AGY)**：自动优先复用本地运行中桌面端 / CLI 的 RPC 接口，并在 Antigravity Desktop v2.41+ 无本地端口直连时自动回退至 `agy usage --json` 并原子捕获同次调用身份；同时读取桌面端 `app_storage.json` 实时识别当前登录账号；**严格区分 AGY 自有 Gemini 模型与第三方路由模型（Claude / GPT / Opus）**——菜单栏图标、桌面小组件、总览汇总与周期上限只计入自有 Gemini 模型（绝不因第三方池耗尽误标红），同时在 AGY 面板与网页详情页中保留独立的 `Claude / GPT` 5h/周双环（含周额耗尽暂停态提示与旁侧小字周期消费）和可折叠的 Opus 独立成本明细。
+  - **Antigravity (AGY)**：自动优先复用本地运行中桌面端 / CLI 的 RPC 接口，并在 Antigravity Desktop v2.41+ 无本地端口直连时自动回退至 `agy usage --json` 并原子捕获同次调用身份（v2.7.1 新增代理/TLS 认证超时识别、单次自动重试、开始时刻锚定防 5 分钟定时跳拍及打开弹窗即时恢复重试）；同时读取桌面端 `app_storage.json` 实时识别当前登录账号；**严格区分 AGY 自有 Gemini 模型与第三方路由模型（Claude / GPT / Opus）**——菜单栏图标、桌面小组件、总览汇总与周期上限只计入自有 Gemini 模型（绝不因第三方池耗尽误标红），同时在 AGY 面板与网页详情页中保留独立的 `Claude / GPT` 5h/周双环（含周额耗尽暂停态提示与旁侧小字周期消费）和可折叠的 Opus 独立成本明细。
 - **多账号自动检测、零轮询切号监听与离线重置推算（v2.7.0 新增）**：
   - **三平台自动识别与实时切号监听**：内置基于 `DispatchSource` + `stat()` 指纹的零轮询 `AccountChangeWatcher` 与应用激活感知，切换 Codex（双 JWT `access_token` + `id_token` 合并校验）、Claude（Desktop `config.json` 优先并按组织 UUID 严格隔离）、Antigravity（桌面 `app_storage.json` + CLI 原子日志身份）任意账号后约 1–2 秒内自动跟随刷新，无需重启或手动切号；
   - **多账号切换与别名管理**：主面板、桌面 2×2 小窗（支持单账号指定槽位）与网页看板均支持多账号隔离展示、自定义别名（如 主号/小号）及「当前号 / 全部账号」消费口径切换；
@@ -72,8 +72,8 @@
 ### 方式一：直接下载安装包（推荐）
 
 前往 [Releases](https://github.com/QiXinTan/ai-quota-bar/releases) 下载最新版安装包（无需 Xcode，**Apple Silicon `arm64` + Intel `x86_64` Universal Binary**，兼容 **macOS 13 Ventura / 14 Sonoma / 15 Sequoia 及以上系统**）：
-- **DMG 安装包**：`ai-quota-bar-v2.7.0-macOS.dmg` —— 双击打开，将 **ai额度计.app** 拖入 `Applications` 即可。
-- **ZIP 压缩包**：`ai-quota-bar-v2.7.0-macOS.zip` —— 解压后拖入 `/Applications` 或 `~/Applications`。
+- **DMG 安装包**：`ai-quota-bar-v2.7.1-macOS.dmg` —— 双击打开，将 **ai额度计.app** 拖入 `Applications` 即可。
+- **ZIP 压缩包**：`ai-quota-bar-v2.7.1-macOS.zip` —— 解压后拖入 `/Applications` 或 `~/Applications`。
 
 > **首次打开提示**：由于开源个人分发包未购买 Apple Developer 签名，若 macOS 提示“无法验证开发者”，请在 **系统设置 → 隐私与安全性** 中点击 **仍要打开**，或执行：
 > ```zsh

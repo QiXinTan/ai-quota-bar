@@ -629,41 +629,126 @@ public struct AntigravityQuotaClient: Sendable {
             return command.data
         }
 
+        let classifyFailure: @Sendable (String) -> Error? = { stderr in
+            if Self.isNotLoggedInError(stderr) {
+                return AGYCommandFailure.notLoggedIn
+            }
+            if Self.isTransientNetworkOrAuthError(stderr) {
+                return AGYCommandFailure.transientNetworkTimeout
+            }
+            return nil
+        }
+
         // Antigravity CLI 1.5.22+ provides a first-class `agy usage --json` subcommand.
-        // Prefer it first (faster than `--print /usage`), and fall back to `--print /<name>` for older CLIs.
+        // Prefer it first (faster than `--print /usage`). Retry once on transient network/auth timeouts
+        // (e.g. proxy TLS handshake hiccups) instead of falling through to slow legacy `--print /usage`.
         if name == "usage" {
-            do {
-                let payload: Payload = try await QuotaSubprocess.read(
-                    executable: executable,
-                    arguments: ["--log-file", logFilePath, "usage", "--json"],
-                    directory: homeDirectory,
-                    environment: environment,
-                    timeout: .seconds(45),
-                    parse: parseResponse
-                )
-                return (payload, parseCapturedIdentity())
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch QuotaError.timeout {
-                throw QuotaError.timeout
-            } catch {
-                // Reset temporary log before legacy fallback so only the successful run's auth event is parsed.
+            let maxAttempts = 2
+            for attempt in 1...maxAttempts {
                 if let tempLogURL {
                     try? Data().write(to: tempLogURL)
                 }
-                // Fall through to legacy `--print /usage` invocation for older CLIs or fixtures.
+                do {
+                    let payload: Payload = try await QuotaSubprocess.read(
+                        executable: executable,
+                        arguments: ["--log-file", logFilePath, "usage", "--json"],
+                        directory: homeDirectory,
+                        environment: environment,
+                        timeout: .seconds(45),
+                        parse: parseResponse,
+                        classifyFailure: classifyFailure
+                    )
+                    return (payload, parseCapturedIdentity())
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch AGYCommandFailure.notLoggedIn {
+                    throw QuotaError.server("Antigravity CLI 未登录，请先运行 agy 登录")
+                } catch QuotaError.timeout {
+                    if attempt < maxAttempts {
+                        try await Task.sleep(for: .seconds(1))
+                        continue
+                    }
+                    throw QuotaError.server("Antigravity CLI 读取超时，请检查代理或稍后重试")
+                } catch AGYCommandFailure.transientNetworkTimeout {
+                    if attempt < maxAttempts {
+                        try await Task.sleep(for: .seconds(1))
+                        continue
+                    }
+                    throw QuotaError.server("Antigravity CLI 网络/认证超时，请检查代理或稍后重试")
+                } catch {
+                    let logTail = tempLogURL.flatMap { Self.readTailText($0, maxBytes: 32_768) } ?? ""
+                    if Self.isTransientNetworkOrAuthError(logTail) {
+                        if attempt < maxAttempts {
+                            try await Task.sleep(for: .seconds(1))
+                            continue
+                        }
+                        throw QuotaError.server("Antigravity CLI 网络/认证超时，请检查代理或稍后重试")
+                    }
+                    // Reset temporary log before legacy fallback so only the successful run's auth event is parsed.
+                    if let tempLogURL {
+                        try? Data().write(to: tempLogURL)
+                    }
+                    // Fall through to legacy `--print /usage` invocation for older CLIs or fixtures.
+                    break
+                }
             }
         }
 
-        let payload: Payload = try await QuotaSubprocess.read(
-            executable: executable,
-            arguments: ["--print", "/\(name)", "--output-format", "json", "--print-timeout", "40s",
-                        "--log-file", logFilePath, "--settings", #"{"disableSlashCommands":false}"#],
-            directory: homeDirectory,
-            environment: environment,
-            timeout: .seconds(45),
-            parse: parseResponse
-        )
-        return (payload, parseCapturedIdentity())
+        do {
+            let payload: Payload = try await QuotaSubprocess.read(
+                executable: executable,
+                arguments: ["--print", "/\(name)", "--output-format", "json", "--print-timeout", "40s",
+                            "--log-file", logFilePath, "--settings", #"{"disableSlashCommands":false}"#],
+                directory: homeDirectory,
+                environment: environment,
+                timeout: .seconds(45),
+                parse: parseResponse,
+                classifyFailure: classifyFailure
+            )
+            return (payload, parseCapturedIdentity())
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch AGYCommandFailure.notLoggedIn {
+            throw QuotaError.server("Antigravity CLI 未登录，请先运行 agy 登录")
+        } catch AGYCommandFailure.transientNetworkTimeout {
+            throw QuotaError.server("Antigravity CLI 网络/认证超时，请检查代理或稍后重试")
+        } catch QuotaError.timeout {
+            throw QuotaError.server("Antigravity CLI 读取超时，请检查代理或稍后重试")
+        } catch QuotaError.invalidResponse {
+            let logTail = tempLogURL.flatMap { Self.readTailText($0, maxBytes: 32_768) } ?? ""
+            if Self.isTransientNetworkOrAuthError(logTail) {
+                throw QuotaError.server("Antigravity CLI 网络/认证超时，请检查代理或稍后重试")
+            }
+            throw QuotaError.server("Antigravity CLI 未返回有效额度数据")
+        }
+    }
+
+    private enum AGYCommandFailure: Error {
+        case transientNetworkTimeout
+        case notLoggedIn
+    }
+
+    private static func isTransientNetworkOrAuthError(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        guard !lower.isEmpty else { return false }
+        let markers = [
+            "timed out waiting for authentication",
+            "tls handshake timeout",
+            "context deadline exceeded",
+            "i/o timeout",
+            "unexpected eof",
+            "connection reset by peer",
+            "proxyconnect",
+            "temporary failure",
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    private static func isNotLoggedInError(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        guard !lower.isEmpty else { return false }
+        return lower.contains("not logged into antigravity")
+            || lower.contains("not logged in")
+            || lower.contains("authentication required")
     }
 }

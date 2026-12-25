@@ -440,7 +440,7 @@ struct CodexQuotaProbe {
         precondition(abs((result.codex.performance.tps ?? 0) - 200.0) < 0.5)
 
         precondition(result.claude.requests == 1)
-        precondition(abs(result.claude.usd - 0.12) < 0.0001)
+        precondition(abs(result.claude.usd - 0.10) < 0.0001, "Expected Claude Opus 5.5 $0.10, got \(result.claude.usd)")
         precondition(result.claude.performance.isEstimated)
         precondition(abs((result.claude.performance.ttftMedianMs ?? 0) - 2000) < 10)
         precondition(abs((result.claude.performance.tps ?? 0) - 100.0) < 0.5)
@@ -458,13 +458,13 @@ struct CodexQuotaProbe {
         precondition(agyRouted.label == "Opus")
         precondition(agyRouted.requests == 1)
         precondition(agyRouted.totalTokens == 55_000)
-        precondition(abs(agyRouted.usd - 0.375) < 0.0001)
+        precondition(abs(agyRouted.usd - 0.30) < 0.0001, "Expected AGY routed Opus 5.5 $0.30, got \(agyRouted.usd)")
         precondition(agyRouted.topModels.first?.name == "claude-opus-5-5-medium")
 
         let agyCycleWindow = try await scanner.scanWindow(.antigravity, start: now.addingTimeInterval(-3600), end: now, force: true)
         precondition(agyCycleWindow.requests == 3 && abs(agyCycleWindow.usd - 0.5325) < 0.0001)
         let agyRoutedWindow = try await scanner.scanWindow(.antigravity, start: now.addingTimeInterval(-3600), end: now, force: true, routedOnly: true)
-        precondition(agyRoutedWindow.requests == 1 && abs(agyRoutedWindow.usd - 0.375) < 0.0001)
+        precondition(agyRoutedWindow.requests == 1 && abs(agyRoutedWindow.usd - 0.30) < 0.0001)
 
         // Verify .currentCycle & .all ranges across providers
         let cycleRes = try await scanner.scanProvider(.claude, range: .currentCycle, customStart: now.addingTimeInterval(-3600), force: true, now: now)
@@ -525,6 +525,30 @@ struct CodexQuotaProbe {
         precondition(hcSummary.requests == 1 && abs(hcSummary.usd - 0.82) < 0.0001, "Expected GPT-6.3 Healthcare $0.82, got \(hcSummary.usd)")
         let totalWindow = try await gpt63Scanner.scanWindow(.codex, start: now.addingTimeInterval(-3600), end: now, force: true)
         precondition(totalWindow.requests == 4 && abs(totalWindow.usd - 5.84) < 0.0001, "Expected combined window $5.84, got \(totalWindow.usd)")
+
+        // Verify Claude 5.6 (Opus 5.6, Sonnet 5.6, 1M flat, Fast Mode 2x, US geo 1.1x) & Haiku 5.5 (<=100K vs >100K 5x)
+        let claude56Root = FileManager.default.temporaryDirectory.appendingPathComponent("claude56-cost-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: claude56Root) }
+        let claude56Dir = claude56Root.appendingPathComponent(".claude/projects/claude56", isDirectory: true)
+        try fm.createDirectory(at: claude56Dir, withIntermediateDirectories: true)
+        let claude56JSONL = """
+        {"type":"assistant","uuid":"c1","timestamp":"\(tsClaudeEnd)","message":{"id":"m_opus56_std","model":"claude-opus-5-6","usage":{"input_tokens":10000,"cache_read_input_tokens":100000,"cache_creation_input_tokens":30000,"cache_creation":{"ephemeral_5m_input_tokens":20000,"ephemeral_1h_input_tokens":10000},"output_tokens":5000,"speed":"standard","inference_geo":"global"}}}
+        {"type":"assistant","uuid":"c2","timestamp":"\(tsClaudeEnd)","message":{"id":"m_opus56_1m","model":"claude-opus-5-6[1m]","usage":{"input_tokens":50000,"cache_read_input_tokens":300000,"cache_creation_input_tokens":0,"output_tokens":5000,"speed":"standard","inference_geo":"global"}}}
+        {"type":"assistant","uuid":"c3","timestamp":"\(tsClaudeEnd)","message":{"id":"m_opus56_fast","model":"claude-opus-5-6","usage":{"input_tokens":10000,"cache_read_input_tokens":100000,"cache_creation_input_tokens":0,"output_tokens":5000,"speed":"fast","inference_geo":"global"}}}
+        {"type":"assistant","uuid":"c4","timestamp":"\(tsClaudeEnd)","message":{"id":"m_opus56_us","model":"claude-opus-5-6","usage":{"input_tokens":10000,"cache_read_input_tokens":100000,"cache_creation_input_tokens":0,"output_tokens":2000,"speed":"standard","inference_geo":"us"}}}
+        {"type":"assistant","uuid":"c5","timestamp":"\(tsClaudeEnd)","message":{"id":"m_sonnet56","model":"claude-sonnet-5-6","usage":{"input_tokens":10000,"cache_read_input_tokens":100000,"cache_creation_input_tokens":30000,"cache_creation":{"ephemeral_5m_input_tokens":20000,"ephemeral_1h_input_tokens":10000},"output_tokens":5000}}}
+        {"type":"assistant","uuid":"c6","timestamp":"\(tsClaudeEnd)","message":{"id":"m_haiku55_short","model":"claude-haiku-5-5","usage":{"input_tokens":20000,"cache_read_input_tokens":80000,"cache_creation_input_tokens":0,"output_tokens":4000}}}
+        {"type":"assistant","uuid":"c7","timestamp":"\(tsClaudeEnd)","message":{"id":"m_haiku55_long","model":"claude-haiku-5-5","usage":{"input_tokens":20000,"cache_read_input_tokens":90000,"cache_creation_input_tokens":0,"output_tokens":4000}}}
+        """
+        try claude56JSONL.write(to: claude56Dir.appendingPathComponent("session.jsonl"), atomically: true, encoding: .utf8)
+        let claude56Scanner = LocalUsageCostScanner(homeDirectory: claude56Root)
+        let claude56Summary = try await claude56Scanner.scanProvider(.claude, range: .day, force: true, now: now)
+        precondition(claude56Summary.requests == 7, "Expected 7 Claude 5.6/5.5 requests, got \(claude56Summary.requests)")
+        precondition(claude56Summary.unpricedTokens == 0, "Expected 0 unpriced tokens, got \(claude56Summary.unpricedTokens)")
+        // 0.34 + 0.36 + 0.32 + 0.11 + 0.17 + 0.0048 + 0.0245 = 1.3293
+        precondition(abs(claude56Summary.usd - 1.3293) < 0.0001, "Expected Claude 5.6/5.5 total $1.3293, got \(claude56Summary.usd)")
+        let claude56Window = try await claude56Scanner.scanWindow(.claude, start: now.addingTimeInterval(-3600), end: now, force: true)
+        precondition(claude56Window.requests == 7 && abs(claude56Window.usd - 1.3293) < 0.0001, "Expected Claude 5.6 window $1.3293, got \(claude56Window.usd)")
     }
 
     private static func runMultiAccountSelfTest() throws {
